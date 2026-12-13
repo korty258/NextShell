@@ -1,0 +1,11 @@
+[package]
+name = "nextshell-sftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextshell-core.workspace = true
+nextshell-terminal.workspace = true
+russh-sftp.workspace = true
+tokio.workspace = true

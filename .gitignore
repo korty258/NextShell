@@ -1,0 +1,22 @@
+# Rust build artifacts
+target/
+src-tauri/gen/
+
+# Frontend dependencies & build
+node_modules/
+dist/
+dist-release/
+*.local
+
+# Downloaded offline IP databases (fetched at release time via scripts/download-ipdb.ps1)
+resources/ipdb/*.xdb
+resources/ipdb/*.mmdb
+resources/ipdb/*.mmdb.gz
+resources/ipdb/*.dat
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

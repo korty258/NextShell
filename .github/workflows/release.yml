@@ -1,0 +1,53 @@
+name: Release Dual Editions (Lite & Full)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build Windows Lite & Full Installers
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Build Lite Edition (without IP databases)
+        run: npm run build:lite
+
+      - name: Stage Lite artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $lite = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Copy-Item $lite.FullName "dist-release/$($lite.BaseName -replace '-setup$', '-lite-setup').exe"
+          Copy-Item target/release/nextshell-desktop.exe "dist-release/NextShell-x64-portable.exe"
+
+      - name: Download Domestic & Global Offline IP Databases
+        shell: pwsh
+        run: ./scripts/download-ipdb.ps1
+
+      - name: Build Full Edition (with bundled ip2region + DB-IP Lite)
+        run: npm run build:full
+
+      - name: Stage Full artifact
+        shell: pwsh
+        run: |
+          $full = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Copy-Item $full.FullName "dist-release/$($full.BaseName -replace '-setup$', '-full-ipdb-setup').exe"
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextshell-windows-x64
+          path: dist-release/*

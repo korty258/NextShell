@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nextshell-core",
+    "crates/nextshell-vault",
+    "crates/nextshell-terminal",
+    "crates/nextshell-monitor",
+    "crates/nextshell-sftp",
+    "crates/nextshell-net",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+nextshell-core = { path = "crates/nextshell-core" }
+nextshell-vault = { path = "crates/nextshell-vault" }
+nextshell-terminal = { path = "crates/nextshell-terminal" }
+nextshell-monitor = { path = "crates/nextshell-monitor" }
+nextshell-sftp = { path = "crates/nextshell-sftp" }
+nextshell-net = { path = "crates/nextshell-net" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+zeroize = { version = "1.8", features = ["derive"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+directories = "6"
+portable-pty = "0.9"
+russh = "0.51"
+russh-sftp = "2.1"
+encoding_rs = "0.8"
+maxminddb = "0.24"
+sysinfo = "0.33"
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"

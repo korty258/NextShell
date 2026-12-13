@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../resources/ipdb/*.xdb": "ipdb/",
+      "../resources/ipdb/*.mmdb": "ipdb/"
+    }
+  }
+}

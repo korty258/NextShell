@@ -1,0 +1,13 @@
+[package]
+name = "nextshell-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextshell-core.workspace = true
+tokio.workspace = true
+portable-pty.workspace = true
+russh.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
