@@ -1,0 +1,31 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: "⚠️ Breaking Changes / 破坏性变更"
+      labels:
+        - breaking-change
+    - title: "🛡️ Security & Safety / 安全与数据保护"
+      labels:
+        - security
+    - title: "🚀 Features / 新增功能"
+      labels:
+        - enhancement
+        - feature
+    - title: "🐛 Bug Fixes / 问题修复"
+      labels:
+        - bug
+        - fix
+    - title: "⚡ Performance & UX / 性能优化与体验改进"
+      labels:
+        - performance
+        - ux
+    - title: "📚 Documentation / 文档更新"
+      labels:
+        - documentation
+    - title: "🔧 Other Changes / 其他变更"
+      labels:
+        - "*"
