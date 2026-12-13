@@ -80,6 +80,8 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SftpEntry | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const reqSeqRef = useRef<number>(0);
 
   // Inline prompt state (new file / new dir / rename / chmod)
   const [promptMode, setPromptMode] = useState<
@@ -93,34 +95,43 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
 
   const loadDir = useCallback(
     async (targetPath: string | null) => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await api.sftpListDir(tabId, targetPath);
+        if (seq !== reqSeqRef.current) return;
         setCurrentPath(res.path);
         setPathInput(res.path);
         setEntries(res.entries);
       } catch (err) {
+        if (seq !== reqSeqRef.current) return;
         const msg =
           typeof err === "object" && err && "message" in err
             ? String((err as { message: unknown }).message)
             : String(err);
         setError(msg);
       } finally {
-        setLoading(false);
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [tabId]
   );
 
-  // Load home dir on tab switch
+  // Load current CWD (when auto-follow is active) or home dir on tab switch
   useEffect(() => {
+    reqSeqRef.current++;
     setEntries([]);
     setCurrentPath("");
     setPathInput("");
     setFilterText("");
     setContextMenu(null);
-    void loadDir(null);
+    setPendingDelete(null);
+    const knownCwd = useAppStore.getState().tabCwds[tabId];
+    const autoFollow = useAppStore.getState().sftpAutoFollow;
+    void loadDir(autoFollow && knownCwd ? knownCwd : null);
   }, [tabId, loadDir]);
 
   // Auto-follow terminal CWD changes when enabled
@@ -159,20 +170,36 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
     };
   }, [contextMenu]);
 
-  // Drag & drop files/folders from OS Explorer directly into SFTP panel
+  // Drag & drop files/folders from OS Explorer directly into SFTP panel (bounds-checked)
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+
+    const isInsideSftpPanel = (pos?: { x: number; y: number }): boolean => {
+      const el = sectionRef.current;
+      if (!el || !pos) return false;
+      const rect = el.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const lx = pos.x / dpr;
+      const ly = pos.y / dpr;
+      return lx >= rect.left && lx <= rect.right && ly >= rect.top && ly <= rect.bottom;
+    };
+
     void getCurrentWebview()
       .onDragDropEvent((event) => {
         if (disposed) return;
-        if (event.payload.type === "over") {
-          setDragOver(true);
+        if (event.payload.type === "over" || event.payload.type === "enter") {
+          setDragOver(isInsideSftpPanel(event.payload.position));
         } else if (event.payload.type === "leave") {
           setDragOver(false);
         } else if (event.payload.type === "drop") {
           setDragOver(false);
-          if (currentPath && event.payload.paths && event.payload.paths.length > 0) {
+          if (
+            currentPath &&
+            event.payload.paths &&
+            event.payload.paths.length > 0 &&
+            isInsideSftpPanel(event.payload.position)
+          ) {
             void enqueueUpload(tabId, event.payload.paths, currentPath);
           }
         }
@@ -366,6 +393,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
 
   return (
     <section
+      ref={sectionRef}
       style={{ height: sftpHeight }}
       className={`shrink-0 flex flex-col bg-white dark:bg-[#0f141e] border-t border-slate-200 dark:border-slate-800/90 relative select-none ${
         dragOver ? "ring-2 ring-inset ring-sky-500" : ""

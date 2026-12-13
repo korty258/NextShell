@@ -3,7 +3,7 @@ use nextshell_core::{
     AppPreferences, HostKeyPrompt, ImportSummary, IpGeoResult, KnownHostEntry, LocalShellProfile,
     NextShellError, PortScanResult, Protocol, QuickCommand, ServerMetrics, SessionConfig,
     SessionGroup, SessionUpsertInput, SftpDirListing, SftpReadTextResult, SftpTransferProgress,
-    TcpingSample, TerminalEvent,
+    SftpWriteTextResult, TcpingSample, TerminalEvent,
 };
 use nextshell_monitor::{poll_ssh_metrics, LinuxMetricsCollector, LocalMetricsCollector};
 use nextshell_terminal::{detect_local_shells as detect_shells_impl, SshConnectParams};
@@ -261,14 +261,16 @@ pub fn detect_local_shells() -> Vec<LocalShellProfile> {
 pub async fn open_local_terminal(
     state: State<'_, AppState>,
     shell_program: Option<String>,
+    shell_args: Option<Vec<String>>,
     cols: u16,
     rows: u16,
     on_event: Channel<TerminalEvent>,
 ) -> ApiResult<OpenTerminalDto> {
     let (tx, mut rx) = mpsc::unbounded_channel::<TerminalEvent>();
+    let args = shell_args.unwrap_or_default();
     let info = state
         .terminal
-        .open_local(shell_program.as_deref(), cols, rows, tx)
+        .open_local(shell_program.as_deref(), &args, cols, rows, tx)
         .await
         .map_err(ApiError::from)?;
 
@@ -396,11 +398,13 @@ pub async fn start_monitor(
     let monitor_id = Uuid::new_v4().to_string();
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
-    state
-        .monitors
-        .lock()
-        .await
-        .insert(monitor_id.clone(), stop_tx);
+    {
+        let mut guard = state.monitors.lock().await;
+        for (_, prev_tx) in guard.drain() {
+            let _ = prev_tx.send(());
+        }
+        guard.insert(monitor_id.clone(), stop_tx);
+    }
 
     let ssh_opt = match &tab_id {
         Some(tid) => state.terminal.get_ssh_session(tid).await,
@@ -516,11 +520,12 @@ pub async fn sftp_write_text(
     tab_id: String,
     path: String,
     content: String,
-) -> ApiResult<u64> {
+    expected_mtime: Option<u64>,
+) -> ApiResult<SftpWriteTextResult> {
     let ssh = require_ssh_for_sftp(&state, &tab_id).await?;
     state
         .sftp
-        .write_text_file(&tab_id, &ssh, &path, &content)
+        .write_text_file(&tab_id, &ssh, &path, &content, expected_mtime)
         .await
         .map_err(ApiError::from)
 }

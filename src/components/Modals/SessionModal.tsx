@@ -12,6 +12,7 @@ export const SessionModal: React.FC = () => {
   const close = useAppStore((s) => s.closeSessionModal);
   const upsertSession = useAppStore((s) => s.upsertSession);
   const openSshTab = useAppStore((s) => s.openSshTab);
+  const showToast = useAppStore((s) => s.showToast);
 
   const [name, setName] = useState("");
   const [groupId, setGroupId] = useState<string>("");
@@ -62,6 +63,16 @@ export const SessionModal: React.FC = () => {
 
   const handleSubmit = async (connectAfter: boolean) => {
     if (!host.trim() || !username.trim()) return;
+    const parsedPort = Number(port);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      showToast("error", "端口号必须是 1 ~ 65535 之间的整数");
+      return;
+    }
+    const parsedKeepalive = Number(keepaliveSecs);
+    if (!Number.isFinite(parsedKeepalive) || parsedKeepalive < 0 || parsedKeepalive > 3600) {
+      showToast("error", "KeepAlive 心跳间隔必须在 0 ~ 3600 秒之间");
+      return;
+    }
     setSaving(true);
     try {
       const payload: SessionUpsertInput = {
@@ -70,7 +81,7 @@ export const SessionModal: React.FC = () => {
         group_id: groupId || null,
         protocol: "ssh",
         host: host.trim(),
-        port: Number(port) || 22,
+        port: parsedPort,
         username: username.trim(),
         auth_kind: authKind,
         shell_program: null,
@@ -81,7 +92,7 @@ export const SessionModal: React.FC = () => {
           .map((t) => t.trim())
           .filter(Boolean),
         notes,
-        keepalive_secs: Number(keepaliveSecs) || 30,
+        keepalive_secs: Math.round(parsedKeepalive),
         enable_monitor: enableMonitor,
       };
       const saved = await upsertSession(payload);
@@ -89,6 +100,12 @@ export const SessionModal: React.FC = () => {
       if (connectAfter) {
         await openSshTab(saved.id);
       }
+    } catch (err) {
+      const msg =
+        typeof err === "object" && err && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      showToast("error", `保存会话失败: ${msg}`);
     } finally {
       setSaving(false);
     }

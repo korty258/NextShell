@@ -1,7 +1,7 @@
 {
   "name": "nextshell",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "GPL-3.0-only",
   "description": "Lightweight next-generation SSH/Local terminal, SFTP file manager, online code editor, and agentless server monitor built with Rust and Tauri v2.",
   "type": "module",

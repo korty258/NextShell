@@ -15,6 +15,7 @@ import type {
   SftpDirListing,
   SftpReadTextResult,
   SftpTransferProgress,
+  SftpWriteTextResult,
   TcpingSample,
   TerminalEvent,
   VaultStatus,
@@ -55,6 +56,7 @@ export const api = {
 
   openLocalTerminal: (
     shellProgram: string | null,
+    shellArgs: string[],
     cols: number,
     rows: number,
     onEvent: (evt: TerminalEvent) => void
@@ -63,6 +65,7 @@ export const api = {
     channel.onmessage = onEvent;
     return invoke<{ tab_id: string; protocol: Protocol }>("open_local_terminal", {
       shellProgram,
+      shellArgs,
       cols,
       rows,
       onEvent: channel,
@@ -114,8 +117,13 @@ export const api = {
     invoke<SftpDirListing>("sftp_list_dir", { tabId, path }),
   sftpReadText: (tabId: string, path: string) =>
     invoke<SftpReadTextResult>("sftp_read_text", { tabId, path }),
-  sftpWriteText: (tabId: string, path: string, content: string) =>
-    invoke<number>("sftp_write_text", { tabId, path, content }),
+  sftpWriteText: (
+    tabId: string,
+    path: string,
+    content: string,
+    expectedMtime: number | null = null
+  ) =>
+    invoke<SftpWriteTextResult>("sftp_write_text", { tabId, path, content, expectedMtime }),
   sftpCreateDir: (tabId: string, path: string) =>
     invoke<void>("sftp_create_dir", { tabId, path }),
   sftpCreateFile: (tabId: string, path: string) =>

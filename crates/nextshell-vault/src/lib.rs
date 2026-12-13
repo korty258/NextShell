@@ -20,6 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const VAULT_VERSION: u32 = 1;
 const DEVICE_KEY_FILE: &str = ".device.key";
 const STORE_FILE: &str = "vault.json";
+const BACKUP_STORE_FILE: &str = "vault.json.bak";
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct MasterKey([u8; 32]);
@@ -87,8 +88,32 @@ impl VaultStore {
         let store_path = dir.join(STORE_FILE);
 
         if store_path.exists() {
-            let raw = fs::read_to_string(&store_path)?;
-            let file: VaultFile = serde_json::from_str(&raw)?;
+            let file: VaultFile = match fs::read_to_string(&store_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<VaultFile>(&raw).ok())
+            {
+                Some(parsed) => parsed,
+                None => {
+                    // Primary vault file is unreadable or corrupted; archive it and fall back to rolling .bak
+                    let bak_path = dir.join(BACKUP_STORE_FILE);
+                    let corrupt_copy = dir.join(format!(
+                        "vault.json.corrupt.{}",
+                        Utc::now().timestamp()
+                    ));
+                    let _ = fs::copy(&store_path, &corrupt_copy);
+                    if bak_path.exists() {
+                        let bak_raw = fs::read_to_string(&bak_path)?;
+                        let recovered: VaultFile = serde_json::from_str(&bak_raw)?;
+                        let _ = fs::copy(&bak_path, &store_path);
+                        recovered
+                    } else {
+                        return Err(NextShellError::Crypto(format!(
+                            "Vault file corrupted and no backup found (saved corrupt copy to {})",
+                            corrupt_copy.display()
+                        )));
+                    }
+                }
+            };
             let key = if !file.master_password_enabled {
                 Some(Self::load_or_create_device_key(&dir)?)
             } else {
@@ -173,6 +198,12 @@ impl VaultStore {
         let nonce_bytes = B64
             .decode(&blob.nonce_b64)
             .map_err(|e| NextShellError::Crypto(e.to_string()))?;
+        if nonce_bytes.len() != 12 {
+            return Err(NextShellError::Crypto(format!(
+                "Invalid AES-GCM nonce length: expected 12 bytes, got {}",
+                nonce_bytes.len()
+            )));
+        }
         let ct = B64
             .decode(&blob.ciphertext_b64)
             .map_err(|e| NextShellError::Crypto(e.to_string()))?;
@@ -188,10 +219,16 @@ impl VaultStore {
 
     fn save(&self) -> Result<()> {
         let path = self.dir.join(STORE_FILE);
+        let bak = self.dir.join(BACKUP_STORE_FILE);
         let tmp = self.dir.join(format!("{STORE_FILE}.tmp"));
         let json = serde_json::to_string_pretty(&self.file)?;
         fs::write(&tmp, json)?;
         set_owner_only_permissions(&tmp);
+        // Preserve rolling backup of last known good vault before atomic swap
+        if path.exists() {
+            let _ = fs::copy(&path, &bak);
+            set_owner_only_permissions(&bak);
+        }
         fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -993,5 +1030,58 @@ Host prod-web
         assert_eq!(parsed[0].port, 2202);
         assert_eq!(parsed[0].user, "ubuntu");
         assert!(parsed[0].identity_file.as_deref().unwrap().contains("id_ed25519"));
+    }
+
+    #[test]
+    fn rejects_invalid_nonce_length_without_panic() {
+        let key = MasterKey([7u8; 32]);
+        let bad_blob = EncryptedBlob {
+            nonce_b64: B64.encode(b"short"),
+            ciphertext_b64: B64.encode(b"ciphertext"),
+        };
+        assert!(VaultStore::decrypt_bytes(&key, &bad_blob).is_err());
+    }
+
+    #[test]
+    fn recovers_from_corrupted_vault_using_rolling_backup() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path()).unwrap();
+        store
+            .upsert_session(SessionUpsertInput {
+                id: None,
+                name: "Survives Corrupt".into(),
+                group_id: None,
+                protocol: Protocol::Ssh,
+                host: "10.0.0.99".into(),
+                port: 22,
+                username: "root".into(),
+                auth_kind: AuthKind::Password,
+                shell_program: None,
+                private_key_path: None,
+                secret: Some("safe-pass".into()),
+                tags: vec![],
+                notes: "".into(),
+                keepalive_secs: 30,
+                enable_monitor: true,
+            })
+            .unwrap();
+        // Trigger second save so vault.json.bak holds the session
+        store
+            .upsert_group(SessionGroup {
+                id: "g-bak".into(),
+                name: "BakGroup".into(),
+                parent_id: None,
+                color: None,
+                order: 9,
+            })
+            .unwrap();
+        drop(store);
+
+        // Corrupt primary vault.json
+        fs::write(dir.path().join(STORE_FILE), "{ broken json !!!").unwrap();
+
+        let recovered = VaultStore::open(dir.path()).unwrap();
+        assert_eq!(recovered.list_sessions().len(), 1);
+        assert_eq!(recovered.list_sessions()[0].name, "Survives Corrupt");
     }
 }

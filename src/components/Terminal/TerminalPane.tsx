@@ -165,11 +165,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
     requestAnimationFrame(() => {
       try {
         fitRef.current?.fit();
+        if (term.cols > 0 && term.rows > 0) {
+          updateTabSize(tab.id, term.cols, term.rows);
+          void api.terminalResize(tab.id, term.cols, term.rows).catch(() => {});
+        }
       } catch {
         // ignore
       }
     });
-  }, [preferences, isDark]);
+  }, [preferences, isDark, tab.id, updateTabSize]);
 
   useEffect(() => {
     if (isFocused) {

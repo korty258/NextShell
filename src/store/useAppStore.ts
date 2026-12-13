@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api } from "../lib/ipc";
-import { extractOsc7Path } from "../lib/osc7";
+import { clearOsc7Buffer, extractOsc7PathForTab } from "../lib/osc7";
 import type {
   ApiErrorPayload,
   AppPreferences,
@@ -50,9 +50,10 @@ export function subscribeTerminalOutput(tabId: string, fn: OutputListener): () =
 
 const osc7UpdatedAt = new Map<string, number>();
 const cwdProbeTimers = new Map<string, number>();
+let monitorEpoch = 0;
 
 function emitTerminalBytes(tabId: string, bytes: Uint8Array) {
-  const oscPath = extractOsc7Path(bytes);
+  const oscPath = extractOsc7PathForTab(tabId, bytes);
   if (oscPath) {
     osc7UpdatedAt.set(tabId, Date.now());
     useAppStore.getState().reportTerminalCwd(tabId, oscPath);
@@ -178,7 +179,8 @@ interface AppState {
 
   openRemoteEditorFile: (tabId: string, path: string) => Promise<void>;
   updateEditorContent: (key: string, content: string) => void;
-  saveEditorFile: (key: string) => Promise<void>;
+  saveEditorFile: (key: string, force?: boolean) => Promise<void>;
+  clearEditorConflict: (key: string) => void;
   reloadEditorFile: (key: string) => Promise<void>;
   closeEditorFile: (key: string) => void;
   setActiveEditorKey: (key: string | null) => void;
@@ -373,27 +375,34 @@ export const useAppStore = create<AppState>((set, get) => ({
   openLocalTab: async (shell) => {
     const label = shell?.name ?? "本地终端";
     const program = shell?.program ?? null;
+    const args = shell?.args ?? [];
+    const dispatchEvent = (targetId: string, evt: TerminalEvent) => {
+      if (evt.kind === "output") {
+        emitTerminalBytes(targetId, new Uint8Array(evt.data));
+      } else if (evt.kind === "exit") {
+        set((s) => ({
+          tabs: s.tabs.map((t) =>
+            t.id === targetId ? { ...t, status: "closed", errorMessage: evt.reason } : t
+          ),
+        }));
+      } else if (evt.kind === "error") {
+        set((s) => ({
+          tabs: s.tabs.map((t) =>
+            t.id === targetId ? { ...t, status: "error", errorMessage: evt.message } : t
+          ),
+        }));
+      }
+    };
     try {
       let resolvedTabId = "";
-      const { tab_id } = await api.openLocalTerminal(program, 110, 32, (evt: TerminalEvent) => {
-        if (!resolvedTabId) return;
-        if (evt.kind === "output") {
-          emitTerminalBytes(resolvedTabId, new Uint8Array(evt.data));
-        } else if (evt.kind === "exit") {
-          set((s) => ({
-            tabs: s.tabs.map((t) =>
-              t.id === resolvedTabId ? { ...t, status: "closed", errorMessage: evt.reason } : t
-            ),
-          }));
-        } else if (evt.kind === "error") {
-          set((s) => ({
-            tabs: s.tabs.map((t) =>
-              t.id === resolvedTabId ? { ...t, status: "error", errorMessage: evt.message } : t
-            ),
-          }));
+      const earlyEvents: TerminalEvent[] = [];
+      const { tab_id } = await api.openLocalTerminal(program, args, 110, 32, (evt: TerminalEvent) => {
+        if (!resolvedTabId) {
+          earlyEvents.push(evt);
+          return;
         }
+        dispatchEvent(resolvedTabId, evt);
       });
-      resolvedTabId = tab_id;
 
       const newTab: TerminalTab = {
         id: tab_id,
@@ -401,6 +410,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         subtitle: program ?? "Local Shell",
         protocol: "local",
         shellProgram: program,
+        shellArgs: args,
         status: "connected",
         cols: 110,
         rows: 32,
@@ -409,6 +419,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         tabs: [...s.tabs, newTab],
         activeTabId: tab_id,
       }));
+      resolvedTabId = tab_id;
+      for (const evt of earlyEvents) {
+        dispatchEvent(tab_id, evt);
+      }
       await get().restartMonitorForActiveTab();
     } catch (err) {
       const e = parseApiError(err);
@@ -433,33 +447,40 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
     set((s) => ({ tabs: [...s.tabs, placeholder], activeTabId: tempId }));
 
+    const dispatchEvent = (targetId: string, evt: TerminalEvent) => {
+      if (evt.kind === "output") {
+        emitTerminalBytes(targetId, new Uint8Array(evt.data));
+      } else if (evt.kind === "exit") {
+        set((s) => ({
+          tabs: s.tabs.map((t) =>
+            t.id === targetId ? { ...t, status: "closed", errorMessage: evt.reason } : t
+          ),
+        }));
+      } else if (evt.kind === "error") {
+        set((s) => ({
+          tabs: s.tabs.map((t) =>
+            t.id === targetId ? { ...t, status: "error", errorMessage: evt.message } : t
+          ),
+        }));
+      }
+    };
+
     try {
       let resolvedTabId = "";
+      const earlyEvents: TerminalEvent[] = [];
       const { tab_id } = await api.openSshTerminal(
         sessionId,
         110,
         32,
         acceptUntrustedKey,
         (evt: TerminalEvent) => {
-          if (!resolvedTabId) return;
-          if (evt.kind === "output") {
-            emitTerminalBytes(resolvedTabId, new Uint8Array(evt.data));
-          } else if (evt.kind === "exit") {
-            set((s) => ({
-              tabs: s.tabs.map((t) =>
-                t.id === resolvedTabId ? { ...t, status: "closed", errorMessage: evt.reason } : t
-              ),
-            }));
-          } else if (evt.kind === "error") {
-            set((s) => ({
-              tabs: s.tabs.map((t) =>
-                t.id === resolvedTabId ? { ...t, status: "error", errorMessage: evt.message } : t
-              ),
-            }));
+          if (!resolvedTabId) {
+            earlyEvents.push(evt);
+            return;
           }
+          dispatchEvent(resolvedTabId, evt);
         }
       );
-      resolvedTabId = tab_id;
 
       set((s) => ({
         tabs: s.tabs.map((t) =>
@@ -467,6 +488,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         ),
         activeTabId: s.activeTabId === tempId ? tab_id : s.activeTabId,
       }));
+      resolvedTabId = tab_id;
+      for (const evt of earlyEvents) {
+        dispatchEvent(tab_id, evt);
+      }
       await get().refreshVaultData();
       await get().restartMonitorForActiveTab();
     } catch (err) {
@@ -497,7 +522,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       await get().openSshTab(tab.sessionConfigId);
     } else {
       await get().openLocalTab(
-        tab.shellProgram ? { name: tab.title, program: tab.shellProgram, args: [] } : undefined
+        tab.shellProgram
+          ? { name: tab.title, program: tab.shellProgram, args: tab.shellArgs ?? [] }
+          : undefined
       );
     }
   },
@@ -508,25 +535,52 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     outputListeners.delete(tabId);
     pendingOutputBuffers.delete(tabId);
+    osc7UpdatedAt.delete(tabId);
+    clearOsc7Buffer(tabId);
+    const probeTimer = cwdProbeTimers.get(tabId);
+    if (probeTimer) {
+      window.clearTimeout(probeTimer);
+      cwdProbeTimers.delete(tabId);
+    }
 
     set((s) => {
       const remaining = s.tabs.filter((t) => t.id !== tabId);
       const nextActive =
         s.activeTabId === tabId ? (remaining[remaining.length - 1]?.id ?? null) : s.activeTabId;
       const nextSecondary = s.secondaryTabId === tabId ? null : s.secondaryTabId;
+      const nextTabCwds = { ...s.tabCwds };
+      delete nextTabCwds[tabId];
+      const nextEditorFiles = s.editorFiles.filter((f) => f.tabId !== tabId);
+      const activeEditorStillExists = nextEditorFiles.some((f) => f.key === s.activeEditorKey);
+      const nextActiveEditorKey = activeEditorStillExists
+        ? s.activeEditorKey
+        : (nextEditorFiles[nextEditorFiles.length - 1]?.key ?? null);
       return {
         tabs: remaining,
         activeTabId: nextActive,
         secondaryTabId: nextSecondary,
         splitMode: nextSecondary === null && remaining.length < 2 ? "none" : s.splitMode,
+        tabCwds: nextTabCwds,
+        editorFiles: nextEditorFiles,
+        activeEditorKey: nextActiveEditorKey,
+        editorOpen: nextEditorFiles.length > 0 ? s.editorOpen : false,
       };
     });
     await get().restartMonitorForActiveTab();
   },
 
   setActiveTab: (tabId) => {
-    if (get().activeTabId === tabId) return;
-    set({ activeTabId: tabId });
+    const { activeTabId, secondaryTabId, splitMode, tabs } = get();
+    if (activeTabId === tabId) return;
+    if (splitMode !== "none" && secondaryTabId === tabId) {
+      const swapped =
+        activeTabId && activeTabId !== tabId
+          ? activeTabId
+          : (tabs.find((t) => t.id !== tabId)?.id ?? null);
+      set({ activeTabId: tabId, secondaryTabId: swapped });
+    } else {
+      set({ activeTabId: tabId });
+    }
     void get().restartMonitorForActiveTab();
   },
 
@@ -805,23 +859,42 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ monitorOpen: open });
     if (open) {
       void get().restartMonitorForActiveTab();
-    } else if (get().monitorId) {
-      const id = get().monitorId!;
-      set({ monitorId: null });
-      void api.stopMonitor(id).catch(() => {});
+    } else {
+      monitorEpoch++;
+      const id = get().monitorId;
+      if (id) {
+        set({ monitorId: null });
+        void api.stopMonitor(id).catch(() => {});
+      }
     }
   },
   setMonitorPaused: (paused) => set({ monitorPaused: paused }),
 
   restartMonitorForActiveTab: async () => {
-    const { monitorId, monitorOpen, activeTabId, tabs, preferences } = get();
+    const epoch = ++monitorEpoch;
+    const { monitorId, monitorOpen, activeTabId, tabs, sessions, preferences } = get();
     if (monitorId) {
       set({ monitorId: null });
       await api.stopMonitor(monitorId).catch(() => {});
     }
-    if (!monitorOpen) return;
+    if (epoch !== monitorEpoch || !monitorOpen) return;
 
     const active = tabs.find((t) => t.id === activeTabId);
+    const activeSessionCfg = active?.sessionConfigId
+      ? sessions.find((s) => s.id === active.sessionConfigId)
+      : null;
+
+    if (
+      active &&
+      active.protocol === "ssh" &&
+      active.status === "connected" &&
+      activeSessionCfg &&
+      activeSessionCfg.enable_monitor === false
+    ) {
+      set({ currentMetrics: null, metricsHistory: [] });
+      return;
+    }
+
     const targetTabId =
       active && active.status === "connected" && active.protocol === "ssh" ? active.id : null;
 
@@ -831,7 +904,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         targetTabId,
         preferences.monitor_interval_ms,
         (metrics) => {
-          if (get().monitorPaused) return;
+          if (epoch !== monitorEpoch || get().monitorPaused) return;
           const memPct =
             metrics.mem_total_bytes > 0
               ? (metrics.mem_used_bytes / metrics.mem_total_bytes) * 100
@@ -851,6 +924,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           }));
         }
       );
+      if (epoch !== monitorEpoch || !get().monitorOpen) {
+        void api.stopMonitor(newMonId).catch(() => {});
+        return;
+      }
       set({ monitorId: newMonId });
     } catch {
       // Ignore transient monitor start error
@@ -876,6 +953,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         fileName,
         content: res.content,
         originalContent: res.content,
+        modifiedSecs: res.modified_secs,
+        reloadSeq: 0,
         saving: false,
       };
       set((s) => ({
@@ -895,24 +974,57 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  saveEditorFile: async (key) => {
+  clearEditorConflict: (key) => {
+    set((s) => ({
+      editorFiles: s.editorFiles.map((f) =>
+        f.key === key ? { ...f, conflictMtime: undefined } : f
+      ),
+    }));
+  },
+
+  saveEditorFile: async (key, force = false) => {
     const file = get().editorFiles.find((f) => f.key === key);
     if (!file || file.saving) return;
     set((s) => ({
-      editorFiles: s.editorFiles.map((f) => (f.key === key ? { ...f, saving: true } : f)),
+      editorFiles: s.editorFiles.map((f) =>
+        f.key === key ? { ...f, saving: true, conflictMtime: undefined } : f
+      ),
     }));
     try {
-      await api.sftpWriteText(file.tabId, file.path, file.content);
+      const res = await api.sftpWriteText(
+        file.tabId,
+        file.path,
+        file.content,
+        force ? null : file.modifiedSecs
+      );
       set((s) => ({
         editorFiles: s.editorFiles.map((f) =>
           f.key === key
-            ? { ...f, saving: false, originalContent: file.content, lastSavedAt: Date.now() }
+            ? {
+                ...f,
+                saving: false,
+                originalContent: file.content,
+                modifiedSecs: res.modified_secs ?? f.modifiedSecs,
+                conflictMtime: undefined,
+                lastSavedAt: Date.now(),
+              }
             : f
         ),
       }));
       get().showToast("success", `已保存 ${file.fileName} 至远端服务器`);
     } catch (err) {
       const e = parseApiError(err);
+      const conflictMatch = e.message.match(/REMOTE_CONFLICT:(\d+)/);
+      if (conflictMatch) {
+        const remoteMtime = Number(conflictMatch[1]);
+        set((s) => ({
+          editorFiles: s.editorFiles.map((f) =>
+            f.key === key ? { ...f, saving: false, conflictMtime: remoteMtime } : f
+          ),
+        }));
+        get().showToast("error", "远端文件已被外部修改，请确认是否强制覆盖或重新加载");
+        return;
+      }
       set((s) => ({
         editorFiles: s.editorFiles.map((f) => (f.key === key ? { ...f, saving: false } : f)),
       }));
@@ -927,7 +1039,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await api.sftpReadText(file.tabId, file.path);
       set((s) => ({
         editorFiles: s.editorFiles.map((f) =>
-          f.key === key ? { ...f, content: res.content, originalContent: res.content } : f
+          f.key === key
+            ? {
+                ...f,
+                content: res.content,
+                originalContent: res.content,
+                modifiedSecs: res.modified_secs,
+                conflictMtime: undefined,
+                reloadSeq: f.reloadSeq + 1,
+              }
+            : f
         ),
       }));
       get().showToast("info", `已从远端重新加载 ${file.fileName}`);

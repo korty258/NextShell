@@ -346,6 +346,12 @@ pub struct SftpReadTextResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftpWriteTextResult {
+    pub bytes_written: u64,
+    pub modified_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SftpTransferProgress {
     pub transfer_id: String,
     pub direction: String,

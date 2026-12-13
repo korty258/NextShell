@@ -36,11 +36,12 @@ impl TerminalManager {
     pub async fn open_local(
         &self,
         shell_program: Option<&str>,
+        shell_args: &[String],
         cols: u16,
         rows: u16,
         event_tx: mpsc::UnboundedSender<TerminalEvent>,
     ) -> Result<ActiveTabInfo> {
-        let pty = LocalPtySession::spawn(shell_program, cols, rows, event_tx)?;
+        let pty = LocalPtySession::spawn(shell_program, shell_args, cols, rows, event_tx)?;
         let tab_id = Uuid::new_v4().to_string();
         self.sessions
             .write()

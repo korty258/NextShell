@@ -5,12 +5,131 @@ pub mod xdb;
 use nextshell_core::{
     IpDbLookupEntry, IpGeoResult, NextShellError, PortScanResult, Result, TcpingSample,
 };
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::net::{lookup_host, TcpStream};
 use tokio::sync::Semaphore;
+
+const MAX_PORT_SCAN_COUNT: usize = 1024;
+const MAX_CACHED_IPDBS: usize = 8;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified_ns: u128,
+}
+
+#[derive(Clone)]
+enum CachedDbData {
+    RawBytes(Arc<Vec<u8>>),
+    Mmdb(Arc<maxminddb::Reader<Vec<u8>>>),
+}
+
+struct CachedIpDb {
+    stamp: FileStamp,
+    data: CachedDbData,
+}
+
+static IPDB_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIpDb>>> = OnceLock::new();
+
+fn ipdb_cache() -> &'static Mutex<HashMap<PathBuf, CachedIpDb>> {
+    IPDB_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Result<FileStamp> {
+    let meta = std::fs::metadata(path)?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(FileStamp {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+fn load_cached_db(path: &Path, format: &str) -> Result<CachedDbData> {
+    let stamp = file_stamp(path)?;
+    if let Ok(cache) = ipdb_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            if entry.stamp == stamp {
+                return Ok(entry.data.clone());
+            }
+        }
+    }
+
+    let data = if format == "mmdb" {
+        CachedDbData::Mmdb(Arc::new(mmdb::open_reader(path)?))
+    } else {
+        CachedDbData::RawBytes(Arc::new(std::fs::read(path)?))
+    };
+
+    if let Ok(mut cache) = ipdb_cache().lock() {
+        if cache.len() >= MAX_CACHED_IPDBS && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedIpDb {
+                stamp,
+                data: data.clone(),
+            },
+        );
+    }
+
+    Ok(data)
+}
+
+/// Normalizes user-entered targets such as `https://example.com:8443/path`,
+/// `[2001:db8::1]:22`, `user@10.0.0.1`, or `1.1.1.1:443` down to a bare host/IP.
+pub fn normalize_target_host(raw: &str) -> String {
+    let mut s = raw.trim();
+    for scheme in ["https://", "http://", "ssh://", "tcp://"] {
+        if s.len() >= scheme.len() && s[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            s = &s[scheme.len()..];
+            break;
+        }
+    }
+    if let Some((before_delim, _)) = s.split_once(['/', '?', '#']) {
+        s = before_delim;
+    }
+    if let Some((_, after_at)) = s.rsplit_once('@') {
+        s = after_at;
+    }
+    s = s.trim();
+
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((inside, _)) = rest.split_once(']') {
+            return inside.trim().to_string();
+        }
+    }
+
+    if s.parse::<IpAddr>().is_ok() {
+        return s.to_string();
+    }
+
+    if let Some((host_part, port_part)) = s.rsplit_once(':') {
+        if !host_part.contains(':') && port_part.parse::<u16>().is_ok() {
+            return host_part.trim().to_string();
+        }
+    }
+
+    s.to_string()
+}
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
 
 pub fn service_name_for_port(port: u16) -> &'static str {
     match port {
@@ -51,13 +170,26 @@ pub fn service_name_for_port(port: u16) -> &'static str {
 }
 
 pub async fn tcping_once(host: &str, port: u16, seq: u32, timeout_ms: u64) -> TcpingSample {
-    let addr_str = format!("{host}:{port}");
+    let clean_host = normalize_target_host(host);
+    if clean_host.is_empty() {
+        return TcpingSample {
+            seq,
+            host: host.to_string(),
+            port,
+            resolved_ip: None,
+            reachable: false,
+            rtt_ms: None,
+            error: Some("目标主机不能为空".into()),
+        };
+    }
+
+    let addr_str = format_host_port(&clean_host, port);
     let resolved_ip = match lookup_host(&addr_str).await {
         Ok(mut iter) => iter.next().map(|s| s.ip().to_string()),
         Err(e) => {
             return TcpingSample {
                 seq,
-                host: host.to_string(),
+                host: clean_host,
                 port,
                 resolved_ip: None,
                 reachable: false,
@@ -68,7 +200,7 @@ pub async fn tcping_once(host: &str, port: u16, seq: u32, timeout_ms: u64) -> Tc
     };
 
     let target = match &resolved_ip {
-        Some(ip) => format!("{ip}:{port}"),
+        Some(ip) => format_host_port(ip, port),
         None => addr_str,
     };
 
@@ -81,7 +213,7 @@ pub async fn tcping_once(host: &str, port: u16, seq: u32, timeout_ms: u64) -> Tc
     {
         Ok(Ok(_stream)) => TcpingSample {
             seq,
-            host: host.to_string(),
+            host: clean_host,
             port,
             resolved_ip,
             reachable: true,
@@ -90,7 +222,7 @@ pub async fn tcping_once(host: &str, port: u16, seq: u32, timeout_ms: u64) -> Tc
         },
         Ok(Err(e)) => TcpingSample {
             seq,
-            host: host.to_string(),
+            host: clean_host,
             port,
             resolved_ip,
             reachable: false,
@@ -99,7 +231,7 @@ pub async fn tcping_once(host: &str, port: u16, seq: u32, timeout_ms: u64) -> Tc
         },
         Err(_) => TcpingSample {
             seq,
-            host: host.to_string(),
+            host: clean_host,
             port,
             resolved_ip,
             reachable: false,
@@ -110,31 +242,53 @@ pub async fn tcping_once(host: &str, port: u16, seq: u32, timeout_ms: u64) -> Tc
 }
 
 pub async fn scan_ports(host: &str, ports: Vec<u16>, timeout_ms: u64) -> Result<Vec<PortScanResult>> {
-    let resolved_ip = lookup_host(format!("{host}:80"))
+    let clean_host = normalize_target_host(host);
+    if clean_host.is_empty() {
+        return Err(NextShellError::Other("目标主机不能为空".into()));
+    }
+
+    let unique_ports: Vec<u16> = ports
+        .into_iter()
+        .filter(|p| *p > 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique_ports.is_empty() {
+        return Err(NextShellError::Other("请提供至少一个有效端口 (1-65535)".into()));
+    }
+    if unique_ports.len() > MAX_PORT_SCAN_COUNT {
+        return Err(NextShellError::Other(format!(
+            "单次最多扫描 {MAX_PORT_SCAN_COUNT} 个端口（当前 {} 个），请缩小范围",
+            unique_ports.len()
+        )));
+    }
+
+    let resolved_ip = lookup_host(format_host_port(&clean_host, 80))
         .await
         .map_err(|e| NextShellError::Other(format!("DNS 解析失败: {e}")))?
         .next()
         .map(|s| s.ip().to_string())
-        .ok_or_else(|| NextShellError::Other(format!("无法解析主机 {host}")))?;
+        .ok_or_else(|| NextShellError::Other(format!("无法解析主机 {clean_host}")))?;
 
     let sem = Arc::new(Semaphore::new(64));
     let timeout = Duration::from_millis(timeout_ms.clamp(200, 5000));
-    let mut handles = Vec::with_capacity(ports.len());
+    let mut handles = Vec::with_capacity(unique_ports.len());
 
-    for port in ports {
+    for port in unique_ports {
         let sem = sem.clone();
         let ip = resolved_ip.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
             let start = Instant::now();
-            let target = format!("{ip}:{port}");
-            let (open, rtt_ms) = match tokio::time::timeout(timeout, TcpStream::connect(&target)).await {
-                Ok(Ok(_)) => (
-                    true,
-                    Some((start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
-                ),
-                _ => (false, None),
-            };
+            let target = format_host_port(&ip, port);
+            let (open, rtt_ms) =
+                match tokio::time::timeout(timeout, TcpStream::connect(&target)).await {
+                    Ok(Ok(_)) => (
+                        true,
+                        Some((start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
+                    ),
+                    _ => (false, None),
+                };
             PortScanResult {
                 port,
                 open,
@@ -154,14 +308,29 @@ pub async fn scan_ports(host: &str, ports: Vec<u16>, timeout_ms: u64) -> Result<
     Ok(results)
 }
 
+fn decode_console_line(raw: &[u8]) -> String {
+    #[cfg(windows)]
+    {
+        match std::str::from_utf8(raw) {
+            Ok(s) => s.to_string(),
+            Err(_) => encoding_rs::GB18030.decode(raw).0.into_owned(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
 pub async fn run_system_ping_stream<F>(host: &str, count: u8, mut on_line: F) -> Result<()>
 where
     F: FnMut(String),
 {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::sync::mpsc;
 
-    let clean = host.trim();
+    let clean = normalize_target_host(host);
     if clean.is_empty()
         || !clean
             .chars()
@@ -175,41 +344,73 @@ where
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.args(["-n", &count_str, clean])
+        cmd.args(["-n", &count_str, &clean])
             .creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
     {
-        cmd.args(["-c", &count_str, clean]);
+        cmd.args(["-c", &count_str, &clean]);
     }
 
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| NextShellError::Other("无法捕获 ping 标准输出".into()))?;
+    let stderr = child.stderr.take();
 
-    let mut reader = BufReader::new(stdout);
-    let mut raw_line = Vec::new();
-    loop {
-        raw_line.clear();
-        let n = reader.read_until(b'\n', &mut raw_line).await?;
-        if n == 0 {
-            break;
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    let tx_out = tx.clone();
+    let out_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx_out.send(decode_console_line(&raw_line)).is_err() {
+                        break;
+                    }
+                }
+            }
         }
-        #[cfg(windows)]
-        let line = match std::str::from_utf8(&raw_line) {
-            Ok(s) => s.to_string(),
-            Err(_) => encoding_rs::GB18030.decode(&raw_line).0.into_owned(),
-        };
-        #[cfg(not(windows))]
-        let line = String::from_utf8_lossy(&raw_line).into_owned();
+    });
 
+    let err_task = stderr.map(|err_pipe| {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err_pipe);
+            let mut raw_line = Vec::new();
+            loop {
+                raw_line.clear();
+                match reader.read_until(b'\n', &mut raw_line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx_err.send(decode_console_line(&raw_line)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    drop(tx);
+
+    while let Some(line) = rx.recv().await {
         on_line(line);
     }
 
+    let _ = out_task.await;
+    if let Some(t) = err_task {
+        let _ = t.await;
+    }
     let _ = child.wait().await;
     Ok(())
 }
@@ -242,8 +443,22 @@ fn lookup_single_db(db_path: &Path, ip: IpAddr) -> IpDbLookupEntry {
         };
     }
 
-    match format.as_str() {
-        "mmdb" => match mmdb::lookup_ip(db_path, ip) {
+    let cached = match load_cached_db(db_path, &format) {
+        Ok(d) => d,
+        Err(e) => {
+            return IpDbLookupEntry {
+                format,
+                location: String::new(),
+                isp: String::new(),
+                asn: None,
+                db_path: path_str,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+
+    match (format.as_str(), cached) {
+        ("mmdb", CachedDbData::Mmdb(reader)) => match mmdb::lookup_ip_with_reader(&reader, ip) {
             Ok((location, isp, asn)) => IpDbLookupEntry {
                 format,
                 location,
@@ -261,8 +476,8 @@ fn lookup_single_db(db_path: &Path, ip: IpAddr) -> IpDbLookupEntry {
                 error: Some(e.to_string()),
             },
         },
-        "ip2region" => match ip {
-            IpAddr::V4(v4) => match xdb::lookup_ipv4(db_path, v4) {
+        ("ip2region", CachedDbData::RawBytes(bytes)) => match ip {
+            IpAddr::V4(v4) => match xdb::lookup_ipv4_in_bytes(&bytes, v4) {
                 Ok((location, isp)) => IpDbLookupEntry {
                     format,
                     location,
@@ -289,8 +504,8 @@ fn lookup_single_db(db_path: &Path, ip: IpAddr) -> IpDbLookupEntry {
                 error: Some("ip2region .xdb 仅支持 IPv4（请使用 MMDB 全球库查询 IPv6）".into()),
             },
         },
-        _ => match ip {
-            IpAddr::V4(v4) => match qqwry::lookup_ipv4(db_path, v4) {
+        (_, CachedDbData::RawBytes(bytes)) => match ip {
+            IpAddr::V4(v4) => match qqwry::lookup_ipv4_in_bytes(&bytes, v4) {
                 Ok((location, isp)) => IpDbLookupEntry {
                     format,
                     location,
@@ -316,6 +531,14 @@ fn lookup_single_db(db_path: &Path, ip: IpAddr) -> IpDbLookupEntry {
                 db_path: path_str,
                 error: Some("QQWry .dat 仅支持 IPv4（请使用 MMDB 全球库查询 IPv6）".into()),
             },
+        },
+        _ => IpDbLookupEntry {
+            format,
+            location: String::new(),
+            isp: String::new(),
+            asn: None,
+            db_path: path_str,
+            error: Some("离线 IP 库缓存类型不匹配".into()),
         },
     }
 }
@@ -348,12 +571,27 @@ fn merge_dual_geo(
 
     if ip.is_ipv6() {
         if let Some(g) = gl_ok {
-            return (g.location.clone(), g.isp.clone(), g.asn.clone(), "global".into());
+            return (
+                g.location.clone(),
+                g.isp.clone(),
+                g.asn.clone(),
+                "global".into(),
+            );
         }
         if let Some(c) = cn_ok {
-            return (c.location.clone(), c.isp.clone(), c.asn.clone(), "cn".into());
+            return (
+                c.location.clone(),
+                c.isp.clone(),
+                c.asn.clone(),
+                "cn".into(),
+            );
         }
-        return ("暂未查询到 IPv6 归属地（请配置 .mmdb 全球库）".into(), String::new(), None, "none".into());
+        return (
+            "暂未查询到 IPv6 归属地（请配置 .mmdb 全球库）".into(),
+            String::new(),
+            None,
+            "none".into(),
+        );
     }
 
     match (cn_ok, gl_ok) {
@@ -364,18 +602,38 @@ fn merge_dual_geo(
                 } else {
                     g.isp.clone()
                 };
-                (c.location.clone(), isp, gl_asn.or_else(|| c.asn.clone()), "cn".into())
+                (
+                    c.location.clone(),
+                    isp,
+                    gl_asn.or_else(|| c.asn.clone()),
+                    "cn".into(),
+                )
             } else {
                 let isp = if !g.isp.is_empty() {
                     g.isp.clone()
                 } else {
                     c.isp.clone()
                 };
-                (g.location.clone(), isp, gl_asn.or_else(|| c.asn.clone()), "global".into())
+                (
+                    g.location.clone(),
+                    isp,
+                    gl_asn.or_else(|| c.asn.clone()),
+                    "global".into(),
+                )
             }
         }
-        (Some(c), None) => (c.location.clone(), c.isp.clone(), c.asn.clone(), "cn".into()),
-        (None, Some(g)) => (g.location.clone(), g.isp.clone(), g.asn.clone(), "global".into()),
+        (Some(c), None) => (
+            c.location.clone(),
+            c.isp.clone(),
+            c.asn.clone(),
+            "cn".into(),
+        ),
+        (None, Some(g)) => (
+            g.location.clone(),
+            g.isp.clone(),
+            g.asn.clone(),
+            "global".into(),
+        ),
         (None, None) => (
             "未配置或未命中离线 IP 库".into(),
             String::new(),
@@ -390,7 +648,7 @@ pub async fn lookup_dns_and_geo_dual(
     cn_db: Option<&Path>,
     global_db: Option<&Path>,
 ) -> Result<IpGeoResult> {
-    let trimmed = query.trim();
+    let trimmed = normalize_target_host(query);
     if trimmed.is_empty() {
         return Err(NextShellError::Other("请输入 IP 或域名".into()));
     }
@@ -402,7 +660,7 @@ pub async fn lookup_dns_and_geo_dual(
         resolved_ips.push(ip.to_string());
         primary_ip = Some(ip);
     } else {
-        let iter = lookup_host(format!("{trimmed}:80"))
+        let iter = lookup_host(format_host_port(&trimmed, 80))
             .await
             .map_err(|e| NextShellError::Other(format!("DNS 解析失败: {e}")))?;
         for sock in iter {
@@ -424,12 +682,21 @@ pub async fn lookup_dns_and_geo_dual(
         return Err(NextShellError::Other(format!("无法解析目标: {trimmed}")));
     };
 
-    let cn_result = cn_db.map(|p| lookup_single_db(p, ip));
-    let global_result = global_db.map(|p| lookup_single_db(p, ip));
+    let cn_path = cn_db.map(Path::to_path_buf);
+    let global_path = global_db.map(Path::to_path_buf);
+
+    let (cn_result, global_result) = tokio::task::spawn_blocking(move || {
+        let cn = cn_path.as_deref().map(|p| lookup_single_db(p, ip));
+        let gl = global_path.as_deref().map(|p| lookup_single_db(p, ip));
+        (cn, gl)
+    })
+    .await
+    .map_err(|e| NextShellError::Other(format!("离线 IP 库查询任务异常: {e}")))?;
+
     let (location, isp, asn, primary_source) = merge_dual_geo(ip, &cn_result, &global_result);
 
     Ok(IpGeoResult {
-        query: trimmed.to_string(),
+        query: trimmed,
         resolved_ips,
         ip: ip.to_string(),
         location,
@@ -445,6 +712,17 @@ pub async fn lookup_dns_and_geo_dual(
 mod dual_tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn normalizes_urls_ports_and_ipv6_targets() {
+        assert_eq!(normalize_target_host("https://Example.COM:8443/a/b?x=1"), "Example.COM");
+        assert_eq!(normalize_target_host("http://192.168.1.1:8080/login"), "192.168.1.1");
+        assert_eq!(normalize_target_host("root@10.0.0.5:22"), "10.0.0.5");
+        assert_eq!(normalize_target_host("[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(normalize_target_host("2606:4700:4700::1111"), "2606:4700:4700::1111");
+        assert_eq!(format_host_port("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(format_host_port("1.1.1.1", 443), "1.1.1.1:443");
+    }
 
     #[test]
     fn prefers_cn_for_domestic_and_global_for_overseas() {
@@ -509,21 +787,30 @@ mod dual_tests {
         let r_cn = lookup_dns_and_geo_dual("223.5.5.5", Some(cn), Some(gl))
             .await
             .unwrap();
-        println!("CN 223.5.5.5 => {:?} | {:?} | {:?}", r_cn.primary_source, r_cn.location, r_cn.isp);
+        println!(
+            "CN 223.5.5.5 => {:?} | {:?} | {:?}",
+            r_cn.primary_source, r_cn.location, r_cn.isp
+        );
         assert_eq!(r_cn.primary_source, "cn");
         assert!(!r_cn.location.is_empty());
 
         let r_ov = lookup_dns_and_geo_dual("8.8.8.8", Some(cn), Some(gl))
             .await
             .unwrap();
-        println!("OV 8.8.8.8 => {:?} | {:?} | {:?}", r_ov.primary_source, r_ov.location, r_ov.isp);
+        println!(
+            "OV 8.8.8.8 => {:?} | {:?} | {:?}",
+            r_ov.primary_source, r_ov.location, r_ov.isp
+        );
         assert_eq!(r_ov.primary_source, "global");
         assert!(!r_ov.location.is_empty());
 
         let r_v6 = lookup_dns_and_geo_dual("2606:4700:4700::1111", Some(cn), Some(gl))
             .await
             .unwrap();
-        println!("V6 2606:4700:4700::1111 => {:?} | {:?} | {:?}", r_v6.primary_source, r_v6.location, r_v6.isp);
+        println!(
+            "V6 2606:4700:4700::1111 => {:?} | {:?} | {:?}",
+            r_v6.primary_source, r_v6.location, r_v6.isp
+        );
         assert_eq!(r_v6.primary_source, "global");
         assert!(!r_v6.location.is_empty());
     }

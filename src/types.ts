@@ -163,6 +163,7 @@ export interface TerminalTab {
   protocol: Protocol;
   sessionConfigId?: string;
   shellProgram?: string | null;
+  shellArgs?: string[];
   status: "connecting" | "connected" | "closed" | "error";
   errorMessage?: string;
   cols: number;
@@ -191,6 +192,11 @@ export interface SftpReadTextResult {
   path: string;
   content: string;
   size: number;
+  modified_secs: number | null;
+}
+
+export interface SftpWriteTextResult {
+  bytes_written: number;
   modified_secs: number | null;
 }
 
@@ -233,6 +239,9 @@ export interface EditorFileTab {
   fileName: string;
   content: string;
   originalContent: string;
+  modifiedSecs: number | null;
+  conflictMtime?: number;
+  reloadSeq: number;
   saving: boolean;
   lastSavedAt?: number;
 }

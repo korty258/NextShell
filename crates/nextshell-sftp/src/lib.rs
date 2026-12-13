@@ -1,10 +1,13 @@
 use nextshell_core::{
     NextShellError, Result, SftpDirListing, SftpEntry, SftpReadTextResult, SftpTransferProgress,
+    SftpWriteTextResult,
 };
 use nextshell_terminal::SshSession;
+use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileAttributes;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,6 +33,23 @@ const CWD_PROBE_SCRIPT: &str = concat!(
     ";; esac;; esac; ",
     "done | sort -rn | head -n 1 | cut -f2-"
 );
+
+fn is_sftp_transport_error(err: &SftpClientError) -> bool {
+    !matches!(err, SftpClientError::Status(_))
+}
+
+fn is_io_transport_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::Other
+    )
+}
 
 #[derive(Default)]
 pub struct SftpManager {
@@ -60,6 +80,10 @@ impl SftpManager {
             .await
             .insert(tab_id.to_string(), arc.clone());
         Ok(arc)
+    }
+
+    async fn invalidate_session(&self, tab_id: &str) {
+        self.sessions.write().await.remove(tab_id);
     }
 
     pub async fn close(&self, tab_id: &str) {
@@ -114,18 +138,28 @@ impl SftpManager {
 
         let canonical = match sftp.canonicalize(raw_target).await {
             Ok(p) => p,
-            Err(_) if raw_target == "." => "/".to_string(),
+            Err(e) if raw_target == "." && !is_sftp_transport_error(&e) => "/".to_string(),
             Err(e) => {
-                self.sessions.write().await.remove(tab_id);
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
                 return Err(NextShellError::Sftp(format!(
                     "Cannot access path '{raw_target}': {e}"
                 )));
             }
         };
 
-        let dir_iter = sftp.read_dir(&canonical).await.map_err(|e| {
-            NextShellError::Sftp(format!("Failed to list directory '{canonical}': {e}"))
-        })?;
+        let dir_iter = match sftp.read_dir(&canonical).await {
+            Ok(it) => it,
+            Err(e) => {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to list directory '{canonical}': {e}"
+                )));
+            }
+        };
 
         let mut entries: Vec<SftpEntry> = Vec::new();
         for entry in dir_iter {
@@ -178,10 +212,17 @@ impl SftpManager {
         remote_path: &str,
     ) -> Result<SftpReadTextResult> {
         let sftp = self.get_or_open(tab_id, ssh).await?;
-        let meta = sftp
-            .metadata(remote_path)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to stat '{remote_path}': {e}")))?;
+        let meta = match sftp.metadata(remote_path).await {
+            Ok(m) => m,
+            Err(e) => {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to stat '{remote_path}': {e}"
+                )));
+            }
+        };
 
         if meta.is_dir() {
             return Err(NextShellError::Sftp(format!(
@@ -197,15 +238,27 @@ impl SftpManager {
             )));
         }
 
-        let mut file = sftp
-            .open(remote_path)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to open '{remote_path}': {e}")))?;
+        let mut file = match sftp.open(remote_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to open '{remote_path}': {e}"
+                )));
+            }
+        };
 
         let mut bytes = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut bytes)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to read '{remote_path}': {e}")))?;
+        if let Err(e) = file.read_to_end(&mut bytes).await {
+            if is_io_transport_error(&e) {
+                self.invalidate_session(tab_id).await;
+            }
+            return Err(NextShellError::Sftp(format!(
+                "Failed to read '{remote_path}': {e}"
+            )));
+        }
 
         if looks_like_binary(&bytes) {
             return Err(NextShellError::Sftp(
@@ -230,37 +283,110 @@ impl SftpManager {
         ssh: &SshSession,
         remote_path: &str,
         content: &str,
-    ) -> Result<u64> {
+        expected_mtime: Option<u64>,
+    ) -> Result<SftpWriteTextResult> {
         let sftp = self.get_or_open(tab_id, ssh).await?;
-        let mut file = sftp.create(remote_path).await.map_err(|e| {
-            NextShellError::Sftp(format!("Failed to open '{remote_path}' for writing: {e}"))
-        })?;
+
+        if let Some(expected) = expected_mtime {
+            match sftp.metadata(remote_path).await {
+                Ok(meta) => {
+                    if let Some(current) = meta.mtime.map(|m| m as u64) {
+                        if current != expected {
+                            return Err(NextShellError::Sftp(format!(
+                                "REMOTE_CONFLICT:{current}"
+                            )));
+                        }
+                    }
+                }
+                Err(e) if is_sftp_transport_error(&e) => {
+                    self.invalidate_session(tab_id).await;
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to verify '{remote_path}' before saving: {e}"
+                    )));
+                }
+                Err(_) => {
+                    // File may have been deleted externally or stat unsupported; allow write
+                }
+            }
+        }
+
+        let mut file = match sftp.create(remote_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to open '{remote_path}' for writing: {e}"
+                )));
+            }
+        };
+
         let bytes = content.as_bytes();
-        file.write_all(bytes)
+        if let Err(e) = file.write_all(bytes).await {
+            if is_io_transport_error(&e) {
+                self.invalidate_session(tab_id).await;
+            }
+            return Err(NextShellError::Sftp(format!(
+                "Failed to write '{remote_path}': {e}"
+            )));
+        }
+        if let Err(e) = file.flush().await {
+            if is_io_transport_error(&e) {
+                self.invalidate_session(tab_id).await;
+            }
+            return Err(NextShellError::Sftp(format!(
+                "Failed to flush '{remote_path}': {e}"
+            )));
+        }
+        drop(file);
+
+        let modified_secs = sftp
+            .metadata(remote_path)
             .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to write '{remote_path}': {e}")))?;
-        file.flush()
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to flush '{remote_path}': {e}")))?;
-        Ok(bytes.len() as u64)
+            .ok()
+            .and_then(|m| m.mtime.map(|t| t as u64));
+
+        Ok(SftpWriteTextResult {
+            bytes_written: bytes.len() as u64,
+            modified_secs,
+        })
     }
 
     pub async fn create_dir(&self, tab_id: &str, ssh: &SshSession, path: &str) -> Result<()> {
         let sftp = self.get_or_open(tab_id, ssh).await?;
-        sftp.create_dir(path)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to create directory '{path}': {e}")))
+        if let Err(e) = sftp.create_dir(path).await {
+            if is_sftp_transport_error(&e) {
+                self.invalidate_session(tab_id).await;
+            }
+            return Err(NextShellError::Sftp(format!(
+                "Failed to create directory '{path}': {e}"
+            )));
+        }
+        Ok(())
     }
 
     pub async fn create_file(&self, tab_id: &str, ssh: &SshSession, path: &str) -> Result<()> {
         let sftp = self.get_or_open(tab_id, ssh).await?;
-        let mut f = sftp
-            .create(path)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to create file '{path}': {e}")))?;
-        f.flush()
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to flush '{path}': {e}")))?;
+        let mut f = match sftp.create(path).await {
+            Ok(f) => f,
+            Err(e) => {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to create file '{path}': {e}"
+                )));
+            }
+        };
+        if let Err(e) = f.flush().await {
+            if is_io_transport_error(&e) {
+                self.invalidate_session(tab_id).await;
+            }
+            return Err(NextShellError::Sftp(format!(
+                "Failed to flush '{path}': {e}"
+            )));
+        }
         Ok(())
     }
 
@@ -272,9 +398,15 @@ impl SftpManager {
         new_path: &str,
     ) -> Result<()> {
         let sftp = self.get_or_open(tab_id, ssh).await?;
-        sftp.rename(old_path, new_path).await.map_err(|e| {
-            NextShellError::Sftp(format!("Failed to rename '{old_path}' -> '{new_path}': {e}"))
-        })
+        if let Err(e) = sftp.rename(old_path, new_path).await {
+            if is_sftp_transport_error(&e) {
+                self.invalidate_session(tab_id).await;
+            }
+            return Err(NextShellError::Sftp(format!(
+                "Failed to rename '{old_path}' -> '{new_path}': {e}"
+            )));
+        }
+        Ok(())
     }
 
     pub async fn delete_entry(
@@ -282,16 +414,89 @@ impl SftpManager {
         tab_id: &str,
         ssh: &SshSession,
         path: &str,
-        is_dir: bool,
+        _is_dir: bool,
     ) -> Result<()> {
         let sftp = self.get_or_open(tab_id, ssh).await?;
-        if is_dir {
-            delete_dir_recursive(&sftp, path).await
+        // Always use lstat (symlink_metadata) so symlinks pointing to directories are unlinked
+        // safely rather than recursively deleting the target directory contents.
+        let lstat = match sftp.symlink_metadata(path).await {
+            Ok(m) => m,
+            Err(e) => {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to inspect '{path}' before deletion: {e}"
+                )));
+            }
+        };
+
+        if lstat.is_symlink() || !lstat.is_dir() {
+            if let Err(e) = sftp.remove_file(path).await {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to delete '{path}': {e}"
+                )));
+            }
+            Ok(())
         } else {
-            sftp.remove_file(path)
-                .await
-                .map_err(|e| NextShellError::Sftp(format!("Failed to delete '{path}': {e}")))
+            self.delete_dir_recursive(tab_id, &sftp, path).await
         }
+    }
+
+    async fn delete_dir_recursive(
+        &self,
+        tab_id: &str,
+        sftp: &SftpSession,
+        dir: &str,
+    ) -> Result<()> {
+        let mut stack: Vec<(String, bool)> = vec![(dir.to_string(), false)];
+        while let Some((current, visited)) = stack.pop() {
+            if visited {
+                if let Err(e) = sftp.remove_dir(&current).await {
+                    if is_sftp_transport_error(&e) {
+                        self.invalidate_session(tab_id).await;
+                    }
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to remove dir '{current}': {e}"
+                    )));
+                }
+                continue;
+            }
+            stack.push((current.clone(), true));
+            let entries = match sftp.read_dir(&current).await {
+                Ok(e) => e,
+                Err(e) => {
+                    if is_sftp_transport_error(&e) {
+                        self.invalidate_session(tab_id).await;
+                    }
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to read dir '{current}': {e}"
+                    )));
+                }
+            };
+            for entry in entries {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = join_remote_path(&current, &name);
+                let meta = entry.metadata();
+                if meta.is_dir() && !meta.is_symlink() {
+                    stack.push((child, false));
+                } else if let Err(e) = sftp.remove_file(&child).await {
+                    if is_sftp_transport_error(&e) {
+                        self.invalidate_session(tab_id).await;
+                    }
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to delete '{child}': {e}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn chmod(
@@ -306,9 +511,15 @@ impl SftpManager {
             permissions: Some(mode & 0o7777),
             ..Default::default()
         };
-        sftp.set_metadata(path, attrs)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to chmod '{path}': {e}")))
+        if let Err(e) = sftp.set_metadata(path, attrs).await {
+            if is_sftp_transport_error(&e) {
+                self.invalidate_session(tab_id).await;
+            }
+            return Err(NextShellError::Sftp(format!(
+                "Failed to chmod '{path}': {e}"
+            )));
+        }
+        Ok(())
     }
 
     /// Uploads a single file OR recursively uploads a local directory into `remote_dir`.
@@ -327,14 +538,24 @@ impl SftpManager {
         let sftp = self.get_or_open(tab_id, ssh).await?;
         let cancel = self.register_cancel_flag(transfer_id).await;
         let res = self
-            .upload_path_inner(&sftp, transfer_id, local_path, remote_dir, &cancel, &mut on_progress)
+            .upload_path_inner(
+                tab_id,
+                &sftp,
+                transfer_id,
+                local_path,
+                remote_dir,
+                &cancel,
+                &mut on_progress,
+            )
             .await;
         self.unregister_cancel_flag(transfer_id).await;
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_path_inner<F>(
         &self,
+        tab_id: &str,
         sftp: &SftpSession,
         transfer_id: &str,
         local_path: &str,
@@ -345,34 +566,70 @@ impl SftpManager {
     where
         F: FnMut(SftpTransferProgress),
     {
-        let local = Path::new(local_path);
+        let local = PathBuf::from(local_path);
         let file_name = local
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| NextShellError::Sftp("Invalid local path".into()))?;
-        let root_remote = join_remote_path(remote_dir, file_name);
+            .ok_or_else(|| NextShellError::Sftp("Invalid local path".into()))?
+            .to_string();
+        let root_remote = join_remote_path(remote_dir, &file_name);
 
-        let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
-        let mut dirs_to_create: Vec<String> = Vec::new();
-
-        let meta = tokio::fs::metadata(local)
+        let meta = tokio::fs::symlink_metadata(&local)
             .await
             .map_err(|e| NextShellError::Sftp(format!("Cannot read local path: {e}")))?;
 
-        if meta.is_dir() {
-            collect_local_tree(local, &root_remote, &mut dirs_to_create, &mut files)?;
+        let (dirs_to_create, files) = if meta.is_dir() {
+            let local_clone = local.clone();
+            let root_clone = root_remote.clone();
+            tokio::task::spawn_blocking(move || collect_local_tree(&local_clone, &root_clone))
+                .await
+                .map_err(|e| NextShellError::Sftp(format!("Failed to scan local folder: {e}")))??
         } else {
-            files.push((local.to_path_buf(), root_remote.clone(), meta.len()));
-        }
+            let file_meta = tokio::fs::metadata(&local)
+                .await
+                .map_err(|e| NextShellError::Sftp(format!("Cannot read local file: {e}")))?;
+            (Vec::new(), vec![(local, root_remote.clone(), file_meta.len())])
+        };
 
         let total_bytes: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
 
         for d in &dirs_to_create {
             if cancel.load(Ordering::Relaxed) {
-                emit_cancelled(on_progress, transfer_id, "upload", &root_remote, local_path, 0, total_bytes);
+                emit_cancelled(
+                    on_progress,
+                    transfer_id,
+                    "upload",
+                    &root_remote,
+                    local_path,
+                    0,
+                    total_bytes,
+                );
                 return Err(NextShellError::Sftp("Transfer cancelled".into()));
             }
-            let _ = sftp.create_dir(d).await;
+            match sftp.metadata(d).await {
+                Ok(existing) if existing.is_dir() => {}
+                Ok(_) => {
+                    return Err(NextShellError::Sftp(format!(
+                        "Remote path '{d}' already exists as a file"
+                    )));
+                }
+                Err(e) if is_sftp_transport_error(&e) => {
+                    self.invalidate_session(tab_id).await;
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to inspect remote dir '{d}': {e}"
+                    )));
+                }
+                Err(_) => {
+                    if let Err(e) = sftp.create_dir(d).await {
+                        if is_sftp_transport_error(&e) {
+                            self.invalidate_session(tab_id).await;
+                        }
+                        return Err(NextShellError::Sftp(format!(
+                            "Failed to create remote dir '{d}': {e}"
+                        )));
+                    }
+                }
+            }
         }
 
         let mut transferred = 0u64;
@@ -384,12 +641,22 @@ impl SftpManager {
             let mut src = tokio::fs::File::open(&src_path)
                 .await
                 .map_err(|e| NextShellError::Sftp(format!("Failed to open local file: {e}")))?;
-            let mut dst = sftp.create(&dst_remote).await.map_err(|e| {
-                NextShellError::Sftp(format!("Failed to create remote file '{dst_remote}': {e}"))
-            })?;
+            let mut dst = match sftp.create(&dst_remote).await {
+                Ok(f) => f,
+                Err(e) => {
+                    if is_sftp_transport_error(&e) {
+                        self.invalidate_session(tab_id).await;
+                    }
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to create remote file '{dst_remote}': {e}"
+                    )));
+                }
+            };
 
             loop {
                 if cancel.load(Ordering::Relaxed) {
+                    drop(dst);
+                    let _ = sftp.remove_file(&dst_remote).await;
                     emit_cancelled(
                         on_progress,
                         transfer_id,
@@ -401,16 +668,26 @@ impl SftpManager {
                     );
                     return Err(NextShellError::Sftp("Transfer cancelled".into()));
                 }
-                let n = src
-                    .read(&mut buf)
-                    .await
-                    .map_err(|e| NextShellError::Sftp(format!("Local read error: {e}")))?;
+                let n = match src.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        drop(dst);
+                        let _ = sftp.remove_file(&dst_remote).await;
+                        return Err(NextShellError::Sftp(format!("Local read error: {e}")));
+                    }
+                };
                 if n == 0 {
                     break;
                 }
-                dst.write_all(&buf[..n])
-                    .await
-                    .map_err(|e| NextShellError::Sftp(format!("Remote write error: {e}")))?;
+                if let Err(e) = dst.write_all(&buf[..n]).await {
+                    drop(dst);
+                    if is_io_transport_error(&e) {
+                        self.invalidate_session(tab_id).await;
+                    } else {
+                        let _ = sftp.remove_file(&dst_remote).await;
+                    }
+                    return Err(NextShellError::Sftp(format!("Remote write error: {e}")));
+                }
                 transferred += n as u64;
 
                 if last_emit.elapsed().as_millis() >= 80 || transferred == total_bytes {
@@ -430,9 +707,15 @@ impl SftpManager {
                     last_emit = Instant::now();
                 }
             }
-            dst.flush()
-                .await
-                .map_err(|e| NextShellError::Sftp(format!("Remote flush error: {e}")))?;
+            if let Err(e) = dst.flush().await {
+                drop(dst);
+                if is_io_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                } else {
+                    let _ = sftp.remove_file(&dst_remote).await;
+                }
+                return Err(NextShellError::Sftp(format!("Remote flush error: {e}")));
+            }
         }
 
         let secs = start.elapsed().as_secs_f64().max(0.05);
@@ -468,14 +751,24 @@ impl SftpManager {
         let sftp = self.get_or_open(tab_id, ssh).await?;
         let cancel = self.register_cancel_flag(transfer_id).await;
         let res = self
-            .download_path_inner(&sftp, transfer_id, remote_path, local_path, &cancel, &mut on_progress)
+            .download_path_inner(
+                tab_id,
+                &sftp,
+                transfer_id,
+                remote_path,
+                local_path,
+                &cancel,
+                &mut on_progress,
+            )
             .await;
         self.unregister_cancel_flag(transfer_id).await;
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn download_path_inner<F>(
         &self,
+        tab_id: &str,
         sftp: &SftpSession,
         transfer_id: &str,
         remote_path: &str,
@@ -486,16 +779,24 @@ impl SftpManager {
     where
         F: FnMut(SftpTransferProgress),
     {
-        let meta = sftp
-            .metadata(remote_path)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to stat '{remote_path}': {e}")))?;
+        let meta = match sftp.metadata(remote_path).await {
+            Ok(m) => m,
+            Err(e) => {
+                if is_sftp_transport_error(&e) {
+                    self.invalidate_session(tab_id).await;
+                }
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to stat '{remote_path}': {e}"
+                )));
+            }
+        };
 
         let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
         let mut local_dirs: Vec<PathBuf> = Vec::new();
 
         if meta.is_dir() {
-            collect_remote_tree(
+            self.collect_remote_tree(
+                tab_id,
                 sftp,
                 remote_path,
                 Path::new(local_path),
@@ -527,19 +828,32 @@ impl SftpManager {
         for (src_remote, dst_local, _) in files {
             if let Some(parent) = dst_local.parent() {
                 if !parent.as_os_str().is_empty() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                        NextShellError::Sftp(format!("Failed to create local parent dir: {e}"))
+                    })?;
                 }
             }
-            let mut src = sftp
-                .open(&src_remote)
-                .await
-                .map_err(|e| NextShellError::Sftp(format!("Failed to open '{src_remote}': {e}")))?;
-            let mut dst = tokio::fs::File::create(&dst_local).await.map_err(|e| {
-                NextShellError::Sftp(format!("Failed to create local file: {e}"))
+            let mut src = match sftp.open(&src_remote).await {
+                Ok(f) => f,
+                Err(e) => {
+                    if is_sftp_transport_error(&e) {
+                        self.invalidate_session(tab_id).await;
+                    }
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to open '{src_remote}': {e}"
+                    )));
+                }
+            };
+
+            let part_path = temp_part_path(&dst_local);
+            let mut dst = tokio::fs::File::create(&part_path).await.map_err(|e| {
+                NextShellError::Sftp(format!("Failed to create local temp file: {e}"))
             })?;
 
             loop {
                 if cancel.load(Ordering::Relaxed) {
+                    drop(dst);
+                    let _ = tokio::fs::remove_file(&part_path).await;
                     emit_cancelled(
                         on_progress,
                         transfer_id,
@@ -551,16 +865,25 @@ impl SftpManager {
                     );
                     return Err(NextShellError::Sftp("Transfer cancelled".into()));
                 }
-                let n = src
-                    .read(&mut buf)
-                    .await
-                    .map_err(|e| NextShellError::Sftp(format!("Remote read error: {e}")))?;
+                let n = match src.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        drop(dst);
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        if is_io_transport_error(&e) {
+                            self.invalidate_session(tab_id).await;
+                        }
+                        return Err(NextShellError::Sftp(format!("Remote read error: {e}")));
+                    }
+                };
                 if n == 0 {
                     break;
                 }
-                dst.write_all(&buf[..n])
-                    .await
-                    .map_err(|e| NextShellError::Sftp(format!("Local write error: {e}")))?;
+                if let Err(e) = dst.write_all(&buf[..n]).await {
+                    drop(dst);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(NextShellError::Sftp(format!("Local write error: {e}")));
+                }
                 transferred += n as u64;
 
                 if last_emit.elapsed().as_millis() >= 80 || transferred == total_bytes {
@@ -580,9 +903,19 @@ impl SftpManager {
                     last_emit = Instant::now();
                 }
             }
-            dst.flush()
-                .await
-                .map_err(|e| NextShellError::Sftp(format!("Local flush error: {e}")))?;
+            if let Err(e) = dst.flush().await {
+                drop(dst);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(NextShellError::Sftp(format!("Local flush error: {e}")));
+            }
+            drop(dst);
+
+            if let Err(e) = rename_replacing(&part_path, &dst_local).await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(NextShellError::Sftp(format!(
+                    "Failed to finalize downloaded file: {e}"
+                )));
+            }
         }
 
         let secs = start.elapsed().as_secs_f64().max(0.05);
@@ -600,6 +933,67 @@ impl SftpManager {
         });
 
         Ok(())
+    }
+
+    async fn collect_remote_tree(
+        &self,
+        tab_id: &str,
+        sftp: &SftpSession,
+        remote_root: &str,
+        local_root: &Path,
+        local_dirs: &mut Vec<PathBuf>,
+        files: &mut Vec<(String, PathBuf, u64)>,
+    ) -> Result<()> {
+        let mut stack = vec![(remote_root.to_string(), local_root.to_path_buf())];
+        while let Some((rdir, ldir)) = stack.pop() {
+            local_dirs.push(ldir.clone());
+            let entries = match sftp.read_dir(&rdir).await {
+                Ok(e) => e,
+                Err(e) => {
+                    if is_sftp_transport_error(&e) {
+                        self.invalidate_session(tab_id).await;
+                    }
+                    return Err(NextShellError::Sftp(format!(
+                        "Failed to read remote dir '{rdir}': {e}"
+                    )));
+                }
+            };
+            for entry in entries {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child_remote = join_remote_path(&rdir, &name);
+                let child_local = ldir.join(&name);
+                let meta = entry.metadata();
+                if meta.is_dir() && !meta.is_symlink() {
+                    stack.push((child_remote, child_local));
+                } else if !meta.is_symlink() {
+                    files.push((child_remote, child_local, meta.size.unwrap_or(0)));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn temp_part_path(target: &Path) -> PathBuf {
+    let mut os: OsString = target.as_os_str().to_os_string();
+    os.push(".nextshell.part");
+    PathBuf::from(os)
+}
+
+async fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(from, to).await {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if tokio::fs::try_exists(to).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(to).await;
+                tokio::fs::rename(from, to).await
+            } else {
+                Err(first_err)
+            }
+        }
     }
 }
 
@@ -626,12 +1020,11 @@ fn emit_cancelled<F: FnMut(SftpTransferProgress)>(
     });
 }
 
-fn collect_local_tree(
-    local_root: &Path,
-    remote_root: &str,
-    dirs: &mut Vec<String>,
-    files: &mut Vec<(PathBuf, String, u64)>,
-) -> Result<()> {
+type LocalTreeScan = (Vec<String>, Vec<(PathBuf, String, u64)>);
+
+fn collect_local_tree(local_root: &Path, remote_root: &str) -> Result<LocalTreeScan> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
     let mut stack = vec![(local_root.to_path_buf(), remote_root.to_string())];
     while let Some((ldir, rdir)) = stack.pop() {
         dirs.push(rdir.clone());
@@ -642,81 +1035,22 @@ fn collect_local_tree(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // Use symlink_metadata (lstat) to avoid following symlink loops during recursive upload.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let child_remote = join_remote_path(&rdir, name);
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_dir() {
-                    stack.push((path, child_remote));
-                } else if meta.is_file() {
-                    files.push((path, child_remote, meta.len()));
-                }
+            if meta.is_dir() {
+                stack.push((path, child_remote));
+            } else if meta.is_file() {
+                files.push((path, child_remote, meta.len()));
             }
         }
     }
-    Ok(())
-}
-
-async fn collect_remote_tree(
-    sftp: &SftpSession,
-    remote_root: &str,
-    local_root: &Path,
-    local_dirs: &mut Vec<PathBuf>,
-    files: &mut Vec<(String, PathBuf, u64)>,
-) -> Result<()> {
-    let mut stack = vec![(remote_root.to_string(), local_root.to_path_buf())];
-    while let Some((rdir, ldir)) = stack.pop() {
-        local_dirs.push(ldir.clone());
-        let entries = sftp
-            .read_dir(&rdir)
-            .await
-            .map_err(|e| NextShellError::Sftp(format!("Failed to read remote dir '{rdir}': {e}")))?;
-        for entry in entries {
-            let name = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let child_remote = join_remote_path(&rdir, &name);
-            let child_local = ldir.join(&name);
-            let meta = entry.metadata();
-            if meta.is_dir() && !meta.is_symlink() {
-                stack.push((child_remote, child_local));
-            } else if !meta.is_symlink() {
-                files.push((child_remote, child_local, meta.size.unwrap_or(0)));
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn delete_dir_recursive(sftp: &SftpSession, dir: &str) -> Result<()> {
-    let mut stack: Vec<(String, bool)> = vec![(dir.to_string(), false)];
-    while let Some((current, visited)) = stack.pop() {
-        if visited {
-            sftp.remove_dir(&current).await.map_err(|e| {
-                NextShellError::Sftp(format!("Failed to remove dir '{current}': {e}"))
-            })?;
-            continue;
-        }
-        stack.push((current.clone(), true));
-        let entries = sftp.read_dir(&current).await.map_err(|e| {
-            NextShellError::Sftp(format!("Failed to read dir '{current}': {e}"))
-        })?;
-        for entry in entries {
-            let name = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let child = join_remote_path(&current, &name);
-            let meta = entry.metadata();
-            if meta.is_dir() && !meta.is_symlink() {
-                stack.push((child, false));
-            } else {
-                sftp.remove_file(&child).await.map_err(|e| {
-                    NextShellError::Sftp(format!("Failed to delete '{child}': {e}"))
-                })?;
-            }
-        }
-    }
-    Ok(())
+    Ok((dirs, files))
 }
 
 pub fn join_remote_path(dir: &str, name: &str) -> String {
@@ -785,5 +1119,11 @@ mod tests {
     fn detects_binary_content() {
         assert!(!looks_like_binary(b"hello world\nkey=value\n"));
         assert!(looks_like_binary(b"\x7fELF\x02\x01\x01\x00"));
+    }
+
+    #[test]
+    fn generates_temp_part_path_safely() {
+        let p = temp_part_path(Path::new("/tmp/archive.tar.gz"));
+        assert_eq!(p, PathBuf::from("/tmp/archive.tar.gz.nextshell.part"));
     }
 }

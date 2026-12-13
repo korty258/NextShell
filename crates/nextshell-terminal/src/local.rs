@@ -14,6 +14,7 @@ pub struct LocalPtySession {
 impl LocalPtySession {
     pub fn spawn(
         program: Option<&str>,
+        args: &[String],
         cols: u16,
         rows: u16,
         event_tx: mpsc::UnboundedSender<TerminalEvent>,
@@ -31,7 +32,13 @@ impl LocalPtySession {
         let default_prog = default_shell_program();
         let shell_cmd = program.filter(|s| !s.trim().is_empty()).unwrap_or(&default_prog);
         let mut cmd = CommandBuilder::new(shell_cmd);
-        if shell_cmd.to_lowercase().contains("powershell") || shell_cmd.to_lowercase().contains("pwsh") {
+        if !args.is_empty() {
+            for a in args {
+                cmd.arg(a);
+            }
+        } else if shell_cmd.to_lowercase().contains("powershell")
+            || shell_cmd.to_lowercase().contains("pwsh")
+        {
             cmd.arg("-NoLogo");
         }
         cmd.env("TERM", "xterm-256color");

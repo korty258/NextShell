@@ -23,6 +23,14 @@ pub struct SshConnectParams {
     pub accept_untrusted_key: bool,
 }
 
+pub fn format_ssh_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
 enum SshControl {
     Write(Vec<u8>),
     Resize(u16, u16),
@@ -120,7 +128,7 @@ impl SshSession {
             accepted_host_key: accepted_host_key.clone(),
         };
 
-        let addr = format!("{}:{}", params.host, params.port);
+        let addr = format_ssh_addr(&params.host, params.port);
         let connect_fut = client::connect(Arc::new(config), addr.as_str(), handler);
         let mut handle = match tokio::time::timeout(Duration::from_secs(15), connect_fut).await {
             Ok(Ok(h)) => h,
@@ -352,5 +360,19 @@ impl SshSession {
             .await
             .map_err(|e| NextShellError::Sftp(format!("Failed to start SFTP subsystem: {e}")))?;
         Ok(ch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_ipv4_hostname_and_ipv6_addresses() {
+        assert_eq!(format_ssh_addr("192.168.1.10", 22), "192.168.1.10:22");
+        assert_eq!(format_ssh_addr("server.example.com", 2222), "server.example.com:2222");
+        assert_eq!(format_ssh_addr("2001:db8::1", 22), "[2001:db8::1]:22");
+        assert_eq!(format_ssh_addr("[2001:db8::1]", 2200), "[2001:db8::1]:2200");
+        assert_eq!(format_ssh_addr("  ::1  ", 22), "[::1]:22");
     }
 }

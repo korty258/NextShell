@@ -71,11 +71,16 @@ fn pick_name(g: &GeoNames) -> Option<String> {
     g.iso_code.clone().or_else(|| g.code.clone())
 }
 
-/// Returns (location, isp_or_org, asn_label)
-pub fn lookup_ip(db_path: &Path, ip: IpAddr) -> Result<(String, String, Option<String>)> {
-    let reader = maxminddb::Reader::open_readfile(db_path)
-        .map_err(|e| NextShellError::Other(format!("无法打开 MMDB 数据库: {e}")))?;
+pub fn open_reader(db_path: &Path) -> Result<maxminddb::Reader<Vec<u8>>> {
+    maxminddb::Reader::open_readfile(db_path)
+        .map_err(|e| NextShellError::Other(format!("无法打开 MMDB 数据库: {e}")))
+}
 
+/// Returns (location, isp_or_org, asn_label) using an already-loaded MMDB reader.
+pub fn lookup_ip_with_reader(
+    reader: &maxminddb::Reader<Vec<u8>>,
+    ip: IpAddr,
+) -> Result<(String, String, Option<String>)> {
     let rec: GenericMmdbRecord = match reader.lookup(ip) {
         Ok(r) => r,
         Err(maxminddb::MaxMindDBError::AddressNotFoundError(_)) => {
@@ -130,4 +135,10 @@ pub fn lookup_ip(db_path: &Path, ip: IpAddr) -> Result<(String, String, Option<S
     };
 
     Ok((loc, org, asn))
+}
+
+/// Returns (location, isp_or_org, asn_label)
+pub fn lookup_ip(db_path: &Path, ip: IpAddr) -> Result<(String, String, Option<String>)> {
+    let reader = open_reader(db_path)?;
+    lookup_ip_with_reader(&reader, ip)
 }

@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { basicSetup } from "codemirror";
 import { EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { oneDark } from "@codemirror/theme-one-dark";
 import {
+  AlertTriangle,
   FileCode2,
   Minimize2,
   RefreshCw,
@@ -50,9 +51,11 @@ export const CodeEditorModal: React.FC = () => {
   const setEditorOpen = useAppStore((s) => s.setEditorOpen);
   const setActiveEditorKey = useAppStore((s) => s.setActiveEditorKey);
   const saveEditorFile = useAppStore((s) => s.saveEditorFile);
+  const clearEditorConflict = useAppStore((s) => s.clearEditorConflict);
   const reloadEditorFile = useAppStore((s) => s.reloadEditorFile);
   const closeEditorFile = useAppStore((s) => s.closeEditorFile);
 
+  const [pendingCloseKey, setPendingCloseKey] = useState<string | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
 
@@ -106,13 +109,26 @@ export const CodeEditorModal: React.FC = () => {
       view.destroy();
       viewRef.current = null;
     };
-    // Intentionally re-init on active file identity, originalContent (reload), or theme change
+    // Intentionally re-init on active file identity, explicit reloadSeq, or theme change
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorOpen, activeFile?.key, activeFile?.originalContent, isDark, detectedLang.label]);
+  }, [editorOpen, activeFile?.key, activeFile?.reloadSeq, isDark, detectedLang.label]);
 
   if (!editorOpen || editorFiles.length === 0 || !activeFile) return null;
 
   const isDirty = activeFile.content !== activeFile.originalContent;
+  const pendingCloseFile = pendingCloseKey
+    ? editorFiles.find((f) => f.key === pendingCloseKey) ?? null
+    : null;
+
+  const handleRequestCloseTab = (key: string) => {
+    const target = editorFiles.find((f) => f.key === key);
+    if (!target) return;
+    if (target.content !== target.originalContent) {
+      setPendingCloseKey(key);
+    } else {
+      closeEditorFile(key);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 dark:bg-black/70 backdrop-blur-xs p-5">
@@ -142,7 +158,7 @@ export const CodeEditorModal: React.FC = () => {
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      closeEditorFile(f.key);
+                      handleRequestCloseTab(f.key);
                     }}
                     className="p-0.5 rounded opacity-60 group-hover:opacity-100 hover:bg-slate-200 dark:hover:bg-slate-700"
                   >
@@ -196,6 +212,79 @@ export const CodeEditorModal: React.FC = () => {
             <span>UTF-8</span>
           </div>
         </div>
+
+        {/* Remote mtime Conflict Warning Banner */}
+        {activeFile.conflictMtime !== undefined && (
+          <div className="px-3 py-2 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800/70 flex items-center justify-between gap-2 text-xs shrink-0">
+            <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="truncate">
+                远端文件自打开后已被其他进程修改，直接覆盖可能会丢失远端更改。
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={() => void saveEditorFile(activeFile.key, true)}
+                className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium"
+              >
+                强制覆盖保存
+              </button>
+              <button
+                onClick={() => void reloadEditorFile(activeFile.key)}
+                className="px-2.5 py-1 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100"
+              >
+                重新加载远端版本
+              </button>
+              <button
+                onClick={() => clearEditorConflict(activeFile.key)}
+                className="px-2 py-1 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Unsaved Dirty Tab Close Confirmation Banner */}
+        {pendingCloseFile && (
+          <div className="px-3 py-2 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-800/70 flex items-center justify-between gap-2 text-xs shrink-0">
+            <span className="text-rose-800 dark:text-rose-200 truncate">
+              文件「<span className="font-mono font-medium">{pendingCloseFile.fileName}</span>」有未保存的修改，是否先保存？
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={async () => {
+                  const k = pendingCloseFile.key;
+                  setPendingCloseKey(null);
+                  await saveEditorFile(k);
+                  const latest = useAppStore.getState().editorFiles.find((f) => f.key === k);
+                  if (latest && latest.content === latest.originalContent) {
+                    closeEditorFile(k);
+                  }
+                }}
+                className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
+              >
+                保存并关闭
+              </button>
+              <button
+                onClick={() => {
+                  const k = pendingCloseFile.key;
+                  setPendingCloseKey(null);
+                  closeEditorFile(k);
+                }}
+                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
+              >
+                放弃修改
+              </button>
+              <button
+                onClick={() => setPendingCloseKey(null)}
+                className="px-2 py-1 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* CodeMirror 6 Mount Area */}
         <div ref={hostRef} className="flex-1 min-h-0 overflow-hidden" />
