@@ -2504,8 +2504,13 @@ version = "0.1.1"
 dependencies = [
  "nextshell-core",
  "nextshell-terminal",
+ "rand",
+ "russh",
  "russh-sftp",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

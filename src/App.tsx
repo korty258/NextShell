@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
   ArrowDownUp,
@@ -14,6 +15,8 @@ import { Sidebar } from "./components/Sidebar/Sidebar";
 import { TerminalWorkspace } from "./components/Terminal/TerminalWorkspace";
 import { MonitorPanel } from "./components/Monitor/MonitorPanel";
 import { CodeEditorModal } from "./components/Editor/CodeEditorModal";
+import { EditorGuardModal } from "./components/Editor/EditorGuardModal";
+import { TransferConflictModal } from "./components/Sftp/TransferConflictModal";
 import { TransferManagerModal } from "./components/Sftp/TransferManagerModal";
 import { NetworkToolboxModal } from "./components/Tools/NetworkToolboxModal";
 import { CommandPalette } from "./components/Modals/CommandPalette";
@@ -88,8 +91,59 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // A04-09 / R01-P0-06: Single unified exit path for main window close button & Alt+F4 (StrictMode-safe).
+  useEffect(() => {
+    let disposed = false;
+    let exitApproved = false;
+    let destroyInFlight = false;
+    let unlisten: (() => void) | null = null;
+    const appWindow = getCurrentWindow();
+
+    void appWindow
+      .onCloseRequested((event) => {
+        if (exitApproved) return;
+        let prevented = false;
+        const needsGuard = useAppStore.getState().requestAppExit(() => {
+          // If no guard was needed, let Tauri's default close proceed once without destroy().
+          if (!prevented) return;
+          if (destroyInFlight || exitApproved) return;
+          destroyInFlight = true;
+          exitApproved = true;
+          void appWindow.destroy().catch((err) => {
+            // Never leave exit permanently approved if destroy fails.
+            exitApproved = false;
+            destroyInFlight = false;
+            useAppStore
+              .getState()
+              .showToast("error", `退出窗口失败，已保持应用打开: ${String(err)}`);
+          });
+        });
+        if (needsGuard) {
+          prevented = true;
+          event.preventDefault();
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
-  const runningTransfers = transfers.filter((t) => t.status === "running").length;
+  const runningTransfers = transfers.filter(
+    (t) =>
+      t.status !== "completed" &&
+      t.status !== "skipped" &&
+      t.status !== "cancelled" &&
+      t.status !== "failed" &&
+      t.status !== "recovery_required"
+  ).length;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-[#0b0f17] text-slate-900 dark:text-slate-200 overflow-hidden">
@@ -247,6 +301,8 @@ export const App: React.FC = () => {
       {/* Modals & Inline Code Editor */}
       <CodeEditorModal />
       <TransferManagerModal />
+      <TransferConflictModal />
+      <EditorGuardModal />
       <NetworkToolboxModal />
       <CommandPalette />
       <SessionModal />

@@ -3,6 +3,23 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    RemoteAlreadyExists,
+    InvalidRemoteName,
+    RemoteCreateUnsupported,
+    UploadConflict,
+    TargetChanged,
+    TargetBusy,
+    TransferCancelled,
+    TransferIncomplete,
+    RecoveryRequired,
+    LocalReplaceFailed,
+    EditorDisconnected,
+    RemoteConflict,
+}
+
 #[derive(Debug, Error)]
 pub enum NextShellError {
     #[error("IO error: {0}")]
@@ -33,8 +50,101 @@ pub enum NextShellError {
     Monitor(String),
     #[error("SFTP error: {0}")]
     Sftp(String),
+    #[error("{message}")]
+    SftpWithDetails {
+        message: String,
+        backup_path: Option<String>,
+        backup_status: Option<BackupStatus>,
+        cleanup_warning: Option<String>,
+    },
+    #[error("{message}")]
+    Business {
+        code: ErrorCode,
+        message: String,
+        backup_path: Option<String>,
+        backup_status: Option<BackupStatus>,
+        cleanup_warning: Option<String>,
+        remote_mtime: Option<u64>,
+    },
     #[error("{0}")]
     Other(String),
+}
+
+impl NextShellError {
+    pub fn business(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Business {
+            code,
+            message: message.into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+            remote_mtime: None,
+        }
+    }
+
+    pub fn recovery_required(message: impl Into<String>, backup_path: Option<String>) -> Self {
+        let backup_status = if backup_path.is_some() {
+            Some(BackupStatus::Preserved)
+        } else {
+            Some(BackupStatus::None)
+        };
+        Self::Business {
+            code: ErrorCode::RecoveryRequired,
+            message: message.into(),
+            backup_path,
+            backup_status,
+            cleanup_warning: None,
+            remote_mtime: None,
+        }
+    }
+
+    pub fn recovery_required_with_status(
+        message: impl Into<String>,
+        backup_path: Option<String>,
+        backup_status: BackupStatus,
+        cleanup_warning: Option<String>,
+    ) -> Self {
+        Self::Business {
+            code: ErrorCode::RecoveryRequired,
+            message: message.into(),
+            backup_path,
+            backup_status: Some(backup_status),
+            cleanup_warning,
+            remote_mtime: None,
+        }
+    }
+
+    pub fn sftp_with_details(
+        message: impl Into<String>,
+        backup_path: Option<String>,
+        backup_status: BackupStatus,
+        cleanup_warning: Option<String>,
+    ) -> Self {
+        Self::SftpWithDetails {
+            message: message.into(),
+            backup_path,
+            backup_status: Some(backup_status),
+            cleanup_warning,
+        }
+    }
+
+    pub fn remote_conflict(message: impl Into<String>, remote_mtime: Option<u64>) -> Self {
+        Self::Business {
+            code: ErrorCode::RemoteConflict,
+            message: message.into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+            remote_mtime,
+        }
+    }
+
+    pub fn error_code(&self) -> Option<&ErrorCode> {
+        match self {
+            Self::Business { code, .. } => Some(code),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, NextShellError>;
@@ -351,6 +461,82 @@ pub struct SftpWriteTextResult {
     pub modified_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferPhase {
+    Preparing,
+    AwaitingDecision,
+    Transferring,
+    Verifying,
+    Committing,
+    Recovering,
+    Cancelling,
+    Completed,
+    Skipped,
+    Cancelled,
+    Failed,
+    RecoveryRequired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TransferBatchStats {
+    pub total_files: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupStatus {
+    None,
+    Active,
+    Cleaned,
+    Preserved,
+    Unverified,
+}
+
+fn default_true_allow_overwrite() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferConflictPayload {
+    pub conflict_id: String,
+    pub transfer_id: String,
+    pub tab_id: String,
+    pub direction: String, // "upload" | "download"
+    pub remote_path: String,
+    pub local_path: String,
+    pub file_name: String,
+    pub existing_size: u64,
+    pub existing_mtime: Option<u64>,
+    pub new_size: u64,
+    pub target_changed: bool,
+    pub reason: Option<String>,
+    pub can_apply_remaining: bool,
+    #[serde(default = "default_true_allow_overwrite")]
+    pub allow_overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TransferConflictResolution {
+    Skip {
+        #[serde(default)]
+        apply_to_remaining: bool,
+    },
+    SaveAs {
+        new_name: String,
+    },
+    Overwrite {
+        #[serde(default)]
+        apply_to_remaining: bool,
+    },
+    Cancel,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SftpTransferProgress {
     pub transfer_id: String,
@@ -363,6 +549,34 @@ pub struct SftpTransferProgress {
     pub done: bool,
     pub cancelled: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<ErrorCode>,
+    #[serde(default)]
+    pub phase: Option<TransferPhase>,
+    #[serde(default)]
+    pub conflict: Option<TransferConflictPayload>,
+    #[serde(default)]
+    pub backup_path: Option<String>,
+    #[serde(default)]
+    pub backup_status: Option<BackupStatus>,
+    #[serde(default)]
+    pub cleanup_warning: Option<String>,
+    #[serde(default)]
+    pub stats: Option<TransferBatchStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftpTransferResult {
+    pub root_path: String,
+    pub status: TransferPhase,
+    pub stats: TransferBatchStats,
+    pub message: Option<String>,
+    pub backup_path: Option<String>,
+    #[serde(default)]
+    pub backup_status: Option<BackupStatus>,
+    #[serde(default)]
+    pub cleanup_warning: Option<String>,
+    pub error_code: Option<ErrorCode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -6,7 +6,7 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::{ChannelMsg, Disconnect};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
 pub struct SshConnectParams {
@@ -101,6 +101,7 @@ impl client::Handler for SshClientHandler {
 pub struct SshSession {
     handle: Arc<client::Handle<SshClientHandler>>,
     ctrl_tx: mpsc::UnboundedSender<SshControl>,
+    closed_rx: watch::Receiver<bool>,
     pub newly_trusted_key: Option<(String, String)>,
 }
 
@@ -235,6 +236,7 @@ impl SshSession {
             .map_err(|e| NextShellError::Ssh(format!("Failed to start remote shell: {e}")))?;
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<SshControl>();
+        let (closed_tx, closed_rx) = watch::channel(false);
         let handle = Arc::new(handle);
         let handle_for_task = handle.clone();
 
@@ -293,6 +295,7 @@ impl SshSession {
                     }
                 }
             }
+            closed_tx.send_replace(true);
         });
 
         let newly_trusted_key = accepted_host_key.lock().ok().and_then(|mut g| g.take());
@@ -300,6 +303,7 @@ impl SshSession {
         Ok(Arc::new(Self {
             handle,
             ctrl_tx,
+            closed_rx,
             newly_trusted_key,
         }))
     }
@@ -318,6 +322,14 @@ impl SshSession {
 
     pub fn close(&self) {
         let _ = self.ctrl_tx.send(SshControl::Close);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed_rx.borrow()
+    }
+
+    pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.closed_rx.clone()
     }
 
     /// Execute a lightweight non-interactive command over a separate multiplexed SSH exec channel.

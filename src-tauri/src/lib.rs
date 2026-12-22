@@ -52,6 +52,7 @@ pub fn run() {
             commands::sftp_chmod,
             commands::sftp_upload,
             commands::sftp_download,
+            commands::sftp_resolve_transfer_conflict,
             commands::sftp_cancel_transfer,
             commands::sftp_probe_cwd,
             commands::net_tcping,

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import { basicSetup } from "codemirror";
 import { EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
@@ -9,6 +9,7 @@ import {
   Minimize2,
   RefreshCw,
   Save,
+  Unplug,
   X,
 } from "lucide-react";
 import { detectLanguageByPath } from "../../lib/editorLang";
@@ -55,7 +56,6 @@ export const CodeEditorModal: React.FC = () => {
   const reloadEditorFile = useAppStore((s) => s.reloadEditorFile);
   const closeEditorFile = useAppStore((s) => s.closeEditorFile);
 
-  const [pendingCloseKey, setPendingCloseKey] = useState<string | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
 
@@ -116,19 +116,7 @@ export const CodeEditorModal: React.FC = () => {
   if (!editorOpen || editorFiles.length === 0 || !activeFile) return null;
 
   const isDirty = activeFile.content !== activeFile.originalContent;
-  const pendingCloseFile = pendingCloseKey
-    ? editorFiles.find((f) => f.key === pendingCloseKey) ?? null
-    : null;
-
-  const handleRequestCloseTab = (key: string) => {
-    const target = editorFiles.find((f) => f.key === key);
-    if (!target) return;
-    if (target.content !== target.originalContent) {
-      setPendingCloseKey(key);
-    } else {
-      closeEditorFile(key);
-    }
-  };
+  const isOffline = activeFile.connectionState !== "connected";
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 dark:bg-black/70 backdrop-blur-xs p-5">
@@ -158,7 +146,7 @@ export const CodeEditorModal: React.FC = () => {
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleRequestCloseTab(f.key);
+                      closeEditorFile(f.key);
                     }}
                     className="p-0.5 rounded opacity-60 group-hover:opacity-100 hover:bg-slate-200 dark:hover:bg-slate-700"
                   >
@@ -179,10 +167,10 @@ export const CodeEditorModal: React.FC = () => {
               重载
             </button>
             <button
-              disabled={activeFile.saving || !isDirty}
+              disabled={activeFile.saving || !isDirty || isOffline}
               onClick={() => void saveEditorFile(activeFile.key)}
               className="px-3 py-1 rounded-md text-xs font-medium bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-40 flex items-center gap-1.5 transition-colors"
-              title="保存回远端服务器 (Ctrl+S)"
+              title={isOffline ? "原 SSH 会话已断开，无法直接保存" : "保存回远端服务器 (Ctrl+S)"}
             >
               <Save className="w-3.5 h-3.5" />
               {activeFile.saving ? "保存中..." : "保存 (Ctrl+S)"}
@@ -213,6 +201,18 @@ export const CodeEditorModal: React.FC = () => {
           </div>
         </div>
 
+        {/* Disconnected / Detached Memory Draft Warning Banner */}
+        {isOffline && (
+          <div className="px-3 py-2 bg-slate-100 dark:bg-slate-800/80 border-b border-slate-300 dark:border-slate-700 flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 shrink-0">
+            <Unplug className="w-4 h-4 shrink-0 text-amber-500" />
+            <span>
+              {activeFile.connectionState === "detached"
+                ? `已与原 SSH 会话「${activeFile.hostLabel}」分离，当前内容保留为内存草稿（可查看/编辑/复制，不会自动写回新连接，退出应用后不会保留）。`
+                : `原 SSH 会话「${activeFile.hostLabel}」已断开，当前内容保留为内存草稿（可查看/编辑/复制，退出应用后不会保留）。`}
+            </span>
+          </div>
+        )}
+
         {/* Remote mtime Conflict Warning Banner */}
         {activeFile.conflictMtime !== undefined && (
           <div className="px-3 py-2 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800/70 flex items-center justify-between gap-2 text-xs shrink-0">
@@ -237,47 +237,6 @@ export const CodeEditorModal: React.FC = () => {
               </button>
               <button
                 onClick={() => clearEditorConflict(activeFile.key)}
-                className="px-2 py-1 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Unsaved Dirty Tab Close Confirmation Banner */}
-        {pendingCloseFile && (
-          <div className="px-3 py-2 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-800/70 flex items-center justify-between gap-2 text-xs shrink-0">
-            <span className="text-rose-800 dark:text-rose-200 truncate">
-              文件「<span className="font-mono font-medium">{pendingCloseFile.fileName}</span>」有未保存的修改，是否先保存？
-            </span>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                onClick={async () => {
-                  const k = pendingCloseFile.key;
-                  setPendingCloseKey(null);
-                  await saveEditorFile(k);
-                  const latest = useAppStore.getState().editorFiles.find((f) => f.key === k);
-                  if (latest && latest.content === latest.originalContent) {
-                    closeEditorFile(k);
-                  }
-                }}
-                className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
-              >
-                保存并关闭
-              </button>
-              <button
-                onClick={() => {
-                  const k = pendingCloseFile.key;
-                  setPendingCloseKey(null);
-                  closeEditorFile(k);
-                }}
-                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
-              >
-                放弃修改
-              </button>
-              <button
-                onClick={() => setPendingCloseKey(null)}
                 className="px-2 py-1 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800"
               >
                 取消

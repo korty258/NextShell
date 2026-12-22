@@ -1,9 +1,10 @@
 use crate::state::AppState;
 use nextshell_core::{
-    AppPreferences, HostKeyPrompt, ImportSummary, IpGeoResult, KnownHostEntry, LocalShellProfile,
-    NextShellError, PortScanResult, Protocol, QuickCommand, ServerMetrics, SessionConfig,
-    SessionGroup, SessionUpsertInput, SftpDirListing, SftpReadTextResult, SftpTransferProgress,
-    SftpWriteTextResult, TcpingSample, TerminalEvent,
+    AppPreferences, BackupStatus, ErrorCode, HostKeyPrompt, ImportSummary, IpGeoResult,
+    KnownHostEntry, LocalShellProfile, NextShellError, PortScanResult, Protocol, QuickCommand,
+    ServerMetrics, SessionConfig, SessionGroup, SessionUpsertInput, SftpDirListing,
+    SftpReadTextResult, SftpTransferProgress, SftpTransferResult, SftpWriteTextResult,
+    TcpingSample, TerminalEvent, TransferConflictResolution,
 };
 use nextshell_monitor::{poll_ssh_metrics, LinuxMetricsCollector, LocalMetricsCollector};
 use nextshell_terminal::{detect_local_shells as detect_shells_impl, SshConnectParams};
@@ -20,7 +21,72 @@ use zeroize::Zeroizing;
 pub enum ApiError {
     VaultLocked { message: String },
     HostKeyUntrusted { prompt: Box<HostKeyPrompt>, message: String },
-    General { message: String },
+    RemoteAlreadyExists { message: String },
+    InvalidRemoteName { message: String },
+    RemoteCreateUnsupported {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_status: Option<BackupStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup_warning: Option<String>,
+    },
+    UploadConflict { message: String },
+    TargetChanged {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_status: Option<BackupStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup_warning: Option<String>,
+    },
+    TargetBusy { message: String },
+    TransferCancelled {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_status: Option<BackupStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup_warning: Option<String>,
+    },
+    TransferIncomplete {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_status: Option<BackupStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup_warning: Option<String>,
+    },
+    RecoveryRequired {
+        message: String,
+        backup_path: Option<String>,
+        backup_status: Option<BackupStatus>,
+        cleanup_warning: Option<String>,
+    },
+    LocalReplaceFailed {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_status: Option<BackupStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup_warning: Option<String>,
+    },
+    EditorDisconnected { message: String },
+    RemoteConflict { message: String, remote_mtime: Option<u64> },
+    General {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_status: Option<BackupStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup_warning: Option<String>,
+    },
 }
 
 impl From<NextShellError> for ApiError {
@@ -45,8 +111,76 @@ impl From<NextShellError> for ApiError {
                     previous_fingerprint,
                 }),
             },
+            NextShellError::Business {
+                code,
+                message,
+                backup_path,
+                backup_status,
+                cleanup_warning,
+                remote_mtime,
+            } => match code {
+                ErrorCode::RemoteAlreadyExists => ApiError::RemoteAlreadyExists { message },
+                ErrorCode::InvalidRemoteName => ApiError::InvalidRemoteName { message },
+                ErrorCode::RemoteCreateUnsupported => ApiError::RemoteCreateUnsupported {
+                    message,
+                    backup_path,
+                    backup_status,
+                    cleanup_warning,
+                },
+                ErrorCode::UploadConflict => ApiError::UploadConflict { message },
+                ErrorCode::TargetChanged => ApiError::TargetChanged {
+                    message,
+                    backup_path,
+                    backup_status,
+                    cleanup_warning,
+                },
+                ErrorCode::TargetBusy => ApiError::TargetBusy { message },
+                ErrorCode::TransferCancelled => ApiError::TransferCancelled {
+                    message,
+                    backup_path,
+                    backup_status,
+                    cleanup_warning,
+                },
+                ErrorCode::TransferIncomplete => ApiError::TransferIncomplete {
+                    message,
+                    backup_path,
+                    backup_status,
+                    cleanup_warning,
+                },
+                ErrorCode::RecoveryRequired => ApiError::RecoveryRequired {
+                    message,
+                    backup_path,
+                    backup_status,
+                    cleanup_warning,
+                },
+                ErrorCode::LocalReplaceFailed => ApiError::LocalReplaceFailed {
+                    message,
+                    backup_path,
+                    backup_status,
+                    cleanup_warning,
+                },
+                ErrorCode::EditorDisconnected => ApiError::EditorDisconnected { message },
+                ErrorCode::RemoteConflict => ApiError::RemoteConflict {
+                    message,
+                    remote_mtime,
+                },
+            },
+            NextShellError::SftpWithDetails {
+                message,
+                backup_path,
+                backup_status,
+                cleanup_warning,
+            } => ApiError::General {
+                message,
+                backup_path,
+                backup_status,
+                cleanup_warning,
+            },
             other => ApiError::General {
                 message: other.to_string(),
+                backup_path: None,
+                backup_status: None,
+                cleanup_warning: None,
             },
         }
     }
@@ -71,7 +205,12 @@ pub fn vault_status(state: State<'_, AppState>) -> ApiResult<VaultStatusDto> {
     let v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     Ok(VaultStatusDto {
         locked: v.is_locked(),
         master_password_enabled: v.master_password_enabled(),
@@ -83,7 +222,12 @@ pub fn vault_unlock(state: State<'_, AppState>, password: String) -> ApiResult<(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.unlock(&password).map_err(ApiError::from)
 }
 
@@ -92,7 +236,12 @@ pub fn vault_lock(state: State<'_, AppState>) -> ApiResult<()> {
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.lock();
     Ok(())
 }
@@ -105,7 +254,12 @@ pub fn vault_set_master_password(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.set_master_password(new_password.as_deref())
         .map_err(ApiError::from)
 }
@@ -115,7 +269,12 @@ pub fn get_preferences(state: State<'_, AppState>) -> ApiResult<AppPreferences> 
     let v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     Ok(v.get_preferences())
 }
 
@@ -127,7 +286,12 @@ pub fn save_preferences(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.save_preferences(preferences).map_err(ApiError::from)
 }
 
@@ -136,7 +300,12 @@ pub fn list_groups(state: State<'_, AppState>) -> ApiResult<Vec<SessionGroup>> {
     let v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     Ok(v.list_groups())
 }
 
@@ -145,7 +314,12 @@ pub fn upsert_group(state: State<'_, AppState>, group: SessionGroup) -> ApiResul
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.upsert_group(group).map_err(ApiError::from)
 }
 
@@ -154,7 +328,12 @@ pub fn delete_group(state: State<'_, AppState>, id: String) -> ApiResult<()> {
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.delete_group(&id).map_err(ApiError::from)
 }
 
@@ -163,7 +342,12 @@ pub fn list_sessions(state: State<'_, AppState>) -> ApiResult<Vec<SessionConfig>
     let v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     Ok(v.list_sessions())
 }
 
@@ -175,7 +359,12 @@ pub fn upsert_session(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.upsert_session(input).map_err(ApiError::from)
 }
 
@@ -184,7 +373,12 @@ pub fn delete_session(state: State<'_, AppState>, id: String) -> ApiResult<()> {
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.delete_session(&id).map_err(ApiError::from)
 }
 
@@ -193,7 +387,12 @@ pub fn list_quick_commands(state: State<'_, AppState>) -> ApiResult<Vec<QuickCom
     let v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     Ok(v.list_quick_commands())
 }
 
@@ -205,7 +404,12 @@ pub fn upsert_quick_command(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.upsert_quick_command(command).map_err(ApiError::from)
 }
 
@@ -214,7 +418,12 @@ pub fn delete_quick_command(state: State<'_, AppState>, id: String) -> ApiResult
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.delete_quick_command(&id).map_err(ApiError::from)
 }
 
@@ -223,7 +432,12 @@ pub fn list_known_hosts(state: State<'_, AppState>) -> ApiResult<Vec<KnownHostEn
     let v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     Ok(v.list_known_hosts())
 }
 
@@ -238,7 +452,12 @@ pub fn trust_host_key(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.trust_host_key(host, port, algorithm, fingerprint)
         .map_err(ApiError::from)
 }
@@ -248,7 +467,12 @@ pub fn remove_known_host(state: State<'_, AppState>, host: String, port: u16) ->
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.remove_known_host(&host, port).map_err(ApiError::from)
 }
 
@@ -274,12 +498,21 @@ pub async fn open_local_terminal(
         .await
         .map_err(ApiError::from)?;
 
+    let sftp_for_evt = state.sftp.clone();
+    let tab_id_for_evt = info.tab_id.clone();
     tokio::spawn(async move {
         while let Some(evt) = rx.recv().await {
+            let is_ended = matches!(evt, TerminalEvent::Exit { .. } | TerminalEvent::Error { .. });
+            if is_ended {
+                // R01-P1-01: Wake any pending SFTP conflict waiters immediately on SSH drop/exit.
+                sftp_for_evt.invalidate_session(&tab_id_for_evt).await;
+            }
             if on_event.send(evt).is_err() {
+                sftp_for_evt.invalidate_session(&tab_id_for_evt).await;
                 break;
             }
         }
+        sftp_for_evt.invalidate_session(&tab_id_for_evt).await;
     });
 
     Ok(OpenTerminalDto {
@@ -301,7 +534,12 @@ pub async fn open_ssh_terminal(
         let v = state
             .vault
             .lock()
-            .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+            .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
         let cfg = v.get_session(&session_id).map_err(ApiError::from)?;
         let secret = v
             .get_secret(&session_id)
@@ -339,12 +577,21 @@ pub async fn open_ssh_terminal(
         }
     }
 
+    let sftp_for_evt = state.sftp.clone();
+    let tab_id_for_evt = info.tab_id.clone();
     tokio::spawn(async move {
         while let Some(evt) = rx.recv().await {
+            let is_ended = matches!(evt, TerminalEvent::Exit { .. } | TerminalEvent::Error { .. });
+            if is_ended {
+                // R01-P1-01: Wake any pending SFTP conflict waiters immediately on SSH drop/exit.
+                sftp_for_evt.invalidate_session(&tab_id_for_evt).await;
+            }
             if on_event.send(evt).is_err() {
+                sftp_for_evt.invalidate_session(&tab_id_for_evt).await;
                 break;
             }
         }
+        sftp_for_evt.invalidate_session(&tab_id_for_evt).await;
     });
 
     Ok(OpenTerminalDto {
@@ -483,6 +730,9 @@ async fn require_ssh_for_sftp(
         .await
         .ok_or_else(|| ApiError::General {
             message: "当前标签不是已连接的 SSH 会话".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
         })
 }
 
@@ -548,12 +798,13 @@ pub async fn sftp_create_dir(
 pub async fn sftp_create_file(
     state: State<'_, AppState>,
     tab_id: String,
-    path: String,
-) -> ApiResult<()> {
+    dir: String,
+    name: String,
+) -> ApiResult<String> {
     let ssh = require_ssh_for_sftp(&state, &tab_id).await?;
     state
         .sftp
-        .create_file(&tab_id, &ssh, &path)
+        .create_file_in_dir(&tab_id, &ssh, &dir, &name)
         .await
         .map_err(ApiError::from)
 }
@@ -611,12 +862,12 @@ pub async fn sftp_upload(
     local_path: String,
     remote_dir: String,
     on_progress: Channel<SftpTransferProgress>,
-) -> ApiResult<String> {
+) -> ApiResult<SftpTransferResult> {
     let ssh = require_ssh_for_sftp(&state, &tab_id).await?;
     state
         .sftp
-        .upload_path(&tab_id, &ssh, &transfer_id, &local_path, &remote_dir, |p| {
-            let _ = on_progress.send(p);
+        .upload_path_checked(&tab_id, &ssh, &transfer_id, &local_path, &remote_dir, |p| {
+            on_progress.send(p).is_ok()
         })
         .await
         .map_err(ApiError::from)
@@ -630,15 +881,33 @@ pub async fn sftp_download(
     remote_path: String,
     local_path: String,
     on_progress: Channel<SftpTransferProgress>,
-) -> ApiResult<()> {
+) -> ApiResult<SftpTransferResult> {
     let ssh = require_ssh_for_sftp(&state, &tab_id).await?;
     state
         .sftp
-        .download_path(&tab_id, &ssh, &transfer_id, &remote_path, &local_path, |p| {
-            let _ = on_progress.send(p);
-        })
+        .download_path_checked(
+            &tab_id,
+            &ssh,
+            &transfer_id,
+            &remote_path,
+            &local_path,
+            |p| on_progress.send(p).is_ok(),
+        )
         .await
         .map_err(ApiError::from)
+}
+
+#[tauri::command]
+pub async fn sftp_resolve_transfer_conflict(
+    state: State<'_, AppState>,
+    tab_id: String,
+    transfer_id: String,
+    conflict_id: String,
+    resolution: TransferConflictResolution,
+) -> ApiResult<bool> {
+    Ok(state
+        .sftp
+        .resolve_transfer_conflict(&tab_id, &transfer_id, &conflict_id, resolution))
 }
 
 #[tauri::command]
@@ -791,7 +1060,12 @@ pub fn vault_export_backup(
     let v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.export_encrypted_backup(&backup_password, std::path::Path::new(&dest_path))
         .map_err(ApiError::from)
 }
@@ -805,7 +1079,12 @@ pub fn vault_import_backup(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     v.import_encrypted_backup(&backup_password, std::path::Path::new(&src_path))
         .map_err(ApiError::from)
 }
@@ -818,7 +1097,12 @@ pub fn vault_import_openssh_config(
     let mut v = state
         .vault
         .lock()
-        .map_err(|_| ApiError::General { message: "Vault mutex poisoned".into() })?;
+        .map_err(|_| ApiError::General {
+            message: "Vault mutex poisoned".into(),
+            backup_path: None,
+            backup_status: None,
+            cleanup_warning: None,
+        })?;
     let path_ref = config_path
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -831,4 +1115,46 @@ pub fn get_default_ssh_dir() -> Option<String> {
     nextshell_vault::VaultStore::default_ssh_dir()
         .filter(|p| p.exists())
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f03_v02_api_error_business_variants_preserve_residual_fields() {
+        for (code, expected_tag) in [
+            (ErrorCode::TransferCancelled, "transfer_cancelled"),
+            (ErrorCode::RemoteCreateUnsupported, "remote_create_unsupported"),
+            (ErrorCode::TargetChanged, "target_changed"),
+            (ErrorCode::TransferIncomplete, "transfer_incomplete"),
+            (ErrorCode::LocalReplaceFailed, "local_replace_failed"),
+        ] {
+            let err = NextShellError::Business {
+                code,
+                message: "op failed".into(),
+                backup_path: Some("/work/.x.nextshell.bak".into()),
+                backup_status: Some(BackupStatus::Unverified),
+                cleanup_warning: Some("residual kept".into()),
+                remote_mtime: None,
+            };
+            let api_err = ApiError::from(err);
+            let json = serde_json::to_value(&api_err).expect("serialize ApiError");
+            assert_eq!(json["code"], expected_tag);
+            assert_eq!(json["backup_path"], "/work/.x.nextshell.bak");
+            assert_eq!(json["backup_status"], "unverified");
+            assert_eq!(json["cleanup_warning"], "residual kept");
+        }
+
+        // Backward-compat: when None, optional fields are omitted from JSON.
+        let clean = ApiError::from(NextShellError::business(
+            ErrorCode::TransferCancelled,
+            "cancelled cleanly",
+        ));
+        let json = serde_json::to_value(&clean).expect("serialize clean ApiError");
+        assert_eq!(json["code"], "transfer_cancelled");
+        assert!(json.get("backup_path").is_none());
+        assert!(json.get("backup_status").is_none());
+        assert!(json.get("cleanup_warning").is_none());
+    }
 }

@@ -15,9 +15,11 @@ import type {
   SftpDirListing,
   SftpReadTextResult,
   SftpTransferProgress,
+  SftpTransferResult,
   SftpWriteTextResult,
   TcpingSample,
   TerminalEvent,
+  TransferConflictResolution,
   VaultStatus,
 } from "../types";
 
@@ -126,8 +128,8 @@ export const api = {
     invoke<SftpWriteTextResult>("sftp_write_text", { tabId, path, content, expectedMtime }),
   sftpCreateDir: (tabId: string, path: string) =>
     invoke<void>("sftp_create_dir", { tabId, path }),
-  sftpCreateFile: (tabId: string, path: string) =>
-    invoke<void>("sftp_create_file", { tabId, path }),
+  sftpCreateFile: (tabId: string, dir: string, name: string) =>
+    invoke<string>("sftp_create_file", { tabId, dir, name }),
   sftpRename: (tabId: string, oldPath: string, newPath: string) =>
     invoke<void>("sftp_rename", { tabId, oldPath, newPath }),
   sftpDelete: (tabId: string, path: string, isDir: boolean) =>
@@ -143,7 +145,7 @@ export const api = {
   ) => {
     const channel = new Channel<SftpTransferProgress>();
     channel.onmessage = onProgress;
-    return invoke<string>("sftp_upload", {
+    return invoke<SftpTransferResult>("sftp_upload", {
       tabId,
       transferId,
       localPath,
@@ -160,7 +162,7 @@ export const api = {
   ) => {
     const channel = new Channel<SftpTransferProgress>();
     channel.onmessage = onProgress;
-    return invoke<void>("sftp_download", {
+    return invoke<SftpTransferResult>("sftp_download", {
       tabId,
       transferId,
       remotePath,
@@ -168,6 +170,18 @@ export const api = {
       onProgress: channel,
     });
   },
+  sftpResolveTransferConflict: (
+    tabId: string,
+    transferId: string,
+    conflictId: string,
+    resolution: TransferConflictResolution
+  ) =>
+    invoke<boolean>("sftp_resolve_transfer_conflict", {
+      tabId,
+      transferId,
+      conflictId,
+      resolution,
+    }),
   sftpCancelTransfer: (transferId: string) =>
     invoke<boolean>("sftp_cancel_transfer", { transferId }),
   sftpProbeCwd: (tabId: string) => invoke<string | null>("sftp_probe_cwd", { tabId }),

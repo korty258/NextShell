@@ -98,10 +98,33 @@ export interface HostKeyPrompt {
   previous_fingerprint: string | null;
 }
 
+export type ApiErrorCode =
+  | "vault_locked"
+  | "host_key_untrusted"
+  | "remote_already_exists"
+  | "invalid_remote_name"
+  | "remote_create_unsupported"
+  | "upload_conflict"
+  | "target_changed"
+  | "target_busy"
+  | "transfer_cancelled"
+  | "transfer_incomplete"
+  | "recovery_required"
+  | "local_replace_failed"
+  | "editor_disconnected"
+  | "remote_conflict"
+  | "general";
+
+export type BackupStatus = "none" | "active" | "cleaned" | "preserved" | "unverified";
+
 export interface ApiErrorPayload {
-  code: "vault_locked" | "host_key_untrusted" | "general";
+  code: ApiErrorCode;
   message: string;
   prompt?: HostKeyPrompt;
+  backup_path?: string | null;
+  backup_status?: BackupStatus | null;
+  cleanup_warning?: string | null;
+  remote_mtime?: number | null;
 }
 
 export type TerminalEvent =
@@ -200,6 +223,54 @@ export interface SftpWriteTextResult {
   modified_secs: number | null;
 }
 
+export type TransferPhase =
+  | "preparing"
+  | "awaiting_decision"
+  | "transferring"
+  | "verifying"
+  | "committing"
+  | "recovering"
+  | "cancelling"
+  | "completed"
+  | "skipped"
+  | "cancelled"
+  | "failed"
+  | "recovery_required";
+
+export interface TransferBatchStats {
+  total_files: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface TransferConflictPayload {
+  conflict_id: string;
+  transfer_id: string;
+  tab_id: string;
+  direction: "upload" | "download" | string;
+  remote_path: string;
+  local_path: string;
+  file_name: string;
+  existing_size: number;
+  existing_mtime: number | null;
+  new_size: number;
+  target_changed: boolean;
+  reason: string | null;
+  can_apply_remaining: boolean;
+  allow_overwrite?: boolean;
+  /** Bound at enqueue/receipt time from the owning tab (never from activeTabId). */
+  host_label?: string;
+  host_endpoint?: string;
+}
+
+export type TransferConflictResolution =
+  | { action: "skip"; apply_to_remaining?: boolean }
+  | { action: "save_as"; new_name: string }
+  | { action: "overwrite"; apply_to_remaining?: boolean }
+  | { action: "cancel" };
+
 export interface SftpTransferProgress {
   transfer_id: string;
   direction: "upload" | "download" | string;
@@ -211,12 +282,31 @@ export interface SftpTransferProgress {
   done: boolean;
   cancelled: boolean;
   error: string | null;
+  error_code?: ApiErrorCode | null;
+  phase?: TransferPhase | null;
+  conflict?: TransferConflictPayload | null;
+  backup_path?: string | null;
+  backup_status?: BackupStatus | null;
+  cleanup_warning?: string | null;
+  stats?: TransferBatchStats | null;
+}
+
+export interface SftpTransferResult {
+  root_path: string;
+  status: TransferPhase;
+  stats: TransferBatchStats;
+  message: string | null;
+  backup_path: string | null;
+  backup_status?: BackupStatus | null;
+  cleanup_warning?: string | null;
+  error_code: ApiErrorCode | null;
 }
 
 export interface TransferTask {
   id: string;
   tabId: string;
   hostLabel: string;
+  hostEndpoint?: string;
   direction: "upload" | "download";
   fileName: string;
   isDir: boolean;
@@ -225,20 +315,49 @@ export interface TransferTask {
   transferredBytes: number;
   totalBytes: number;
   speedBps: number;
-  status: "running" | "completed" | "failed" | "cancelled";
+  status: TransferPhase;
   error?: string;
+  errorCode?: ApiErrorCode;
+  backupPath?: string;
+  backupStatus?: BackupStatus;
+  cleanupWarning?: string;
+  stats?: TransferBatchStats;
   startedAt: number;
   finishedAt?: number;
 }
 
+export type EditorConnectionState = "connected" | "disconnected" | "detached";
+
+export type EditorGuardAction =
+  | "close-editor-file"
+  | "close-terminal"
+  | "reconnect-terminal"
+  | "reload-editor-file"
+  | "exit-application";
+
+export type EditorGuardDecision = "save" | "discard" | "cancel" | "keep-draft";
+
+export type EditorSaveResult =
+  | { status: "saved" }
+  | { status: "unchanged" }
+  | { status: "conflict" }
+  | { status: "disconnected" }
+  | { status: "busy" }
+  | { status: "failed"; message: string };
+
 export interface EditorFileTab {
   key: string; // `${tabId}:${path}`
+  instanceId?: string;
   tabId: string;
   hostLabel: string;
   path: string;
   fileName: string;
   content: string;
   originalContent: string;
+  contentRev: number;
+  savedRev: number;
+  connectionState: EditorConnectionState;
+  detachedAt?: number;
   modifiedSecs: number | null;
   conflictMtime?: number;
   reloadSeq: number;

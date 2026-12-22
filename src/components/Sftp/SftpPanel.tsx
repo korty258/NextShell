@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatBytes, formatMtime } from "../../lib/ipc";
+import { isTransferTerminal, validateRemoteEntryName } from "../../lib/editorGuard";
 import { useAppStore } from "../../store/useAppStore";
 import type { SftpEntry } from "../../types";
 
@@ -265,6 +266,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
           title: `保存 ${entry.name}`,
         });
         if (!dest) return;
+        // R01-P0-05: Never bypass backend path+content conflict verification with bare `true`.
         void enqueueDownload(tabId, entry.path, dest, entry.name, false);
       }
     } catch (err) {
@@ -295,20 +297,29 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
   };
 
   const handlePromptConfirm = async () => {
-    if (!promptMode || !promptValue.trim() || !currentPath) return;
+    if (!promptMode || !currentPath) return;
+    const rawVal = promptValue;
     const val = promptValue.trim();
+    if (promptMode.kind === "new_file") {
+      const nameErr = validateRemoteEntryName(rawVal);
+      if (nameErr) {
+        showToast("error", nameErr);
+        return;
+      }
+    } else if (!val) {
+      return;
+    }
     try {
       if (promptMode.kind === "new_dir") {
         await api.sftpCreateDir(tabId, joinPath(currentPath, val));
         showToast("success", `已创建目录 ${val}`);
       } else if (promptMode.kind === "new_file") {
-        const target = joinPath(currentPath, val);
-        await api.sftpCreateFile(tabId, target);
-        showToast("success", `已创建文件 ${val}`);
+        const createdPath = await api.sftpCreateFile(tabId, currentPath, rawVal);
+        showToast("success", `已创建文件 ${rawVal}`);
         setPromptMode(null);
         setPromptValue("");
         await loadDir(currentPath);
-        await openRemoteEditorFile(tabId, target);
+        await openRemoteEditorFile(tabId, createdPath);
         return;
       } else if (promptMode.kind === "rename") {
         const nextPath = joinPath(parentPathOf(promptMode.entry.path), val);
@@ -327,6 +338,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
       setPromptValue("");
       await loadDir(currentPath);
     } catch (err) {
+      // A01-04: On failure, keep promptMode open and preserve the user's input for easy retry.
       const msg =
         typeof err === "object" && err && "message" in err
           ? String((err as { message: unknown }).message)
@@ -382,7 +394,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
   }, [entries, showHidden, filterText]);
 
   const activeTransfer = useMemo(
-    () => transfers.find((t) => t.status === "running") ?? null,
+    () => transfers.find((t) => !isTransferTerminal(t.status)) ?? null,
     [transfers]
   );
 
