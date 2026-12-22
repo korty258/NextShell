@@ -39,7 +39,9 @@ NextShell combines a complete daily-driver server operations workflow into a fas
 ### Integrated SFTP File Manager & Online Code Editor
 - **Multiplexed SFTP Channel**: Reuses the active SSH connection with zero extra handshake and automatic session recovery on transport errors.
 - **Auto Directory Follow**: Automatically tracks terminal `cd` changes via chunk-buffered OSC 7 parsing and zero-config Linux `/proc` CWD probing.
-- **Drag & Drop + Transfer Manager**: Bounds-checked drag-and-drop uploads, recursive file/folder transfers, atomic `.part` downloads, real-time speed/progress, cancellation with partial-file cleanup, and one-click retry.
+- **Drag & drop and recursive transfers** support progress tracking, cancellation and retry. On a name conflict, choose skip, save as, protected overwrite, or cancel. Downloads use a temporary file and recheck the destination before replacing it.
+- **Recovery copies** help protect remote files during overwrite. If a transfer reports a remaining backup or temporary file, check the reported paths before removing anything.
+- **Unsaved changes** are checked before closing, reconnecting, reloading or exiting. A file edited while queued for batch saving needs confirmation again. Copy or save offline drafts before exiting because they live only in memory.
 - **Safety-First File Actions**: Rich right-click menus, `chmod`, rename, create file/folder, one-click terminal `cd` sync, confirmation guard before deletion, and `lstat` symlink protection (unlinking symlinks without touching target directories).
 - **Multi-Tab CodeMirror 6 Editor**: Double-click remote configs or scripts to edit with syntax highlighting (Shell, Nginx, Dockerfile, YAML, JSON, TOML, INI, Python, JS/TS, HTML/CSS, SQL, XML, Markdown), `Ctrl+S` direct save, remote `mtime` overwrite conflict detection, and dirty-tab close prompts.
 
@@ -136,7 +138,8 @@ npm install
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 3. Verify frontend TypeScript & production bundle
+# 3. Run the frontend tests, type check and production build
+npm test
 npm run build
 
 # 4. Launch desktop dev mode with HMR

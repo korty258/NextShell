@@ -13,7 +13,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Planned (v0.2.0)
 - OS Keyring / Windows DPAPI master key protection option for Vault.
 - Multi-line paste safety confirmation modal in terminal panes.
-- Automated integration test suite (mock SSH/SFTP server & Vitest store tests).
+- Expand automated SSH/SFTP integration coverage and Vitest store tests.
+
+---
+
+## [0.1.2] - 2026-12-22
+
+### Data protection
+- Creating a remote file now refuses an existing name without truncating its contents.
+- Upload conflicts offer skip, save as, protected overwrite, or cancel. NextShell checks the target and a recovery copy before overwriting it. If it cannot confirm that restoring is safe, it stops and reports the backup path for manual review.
+- Downloads use a temporary file and recheck the local destination before replacing it. A failed replacement preserves the original.
+
+### Fixed
+- Batch saves skip files edited or reopened while waiting in the queue. Earlier successful saves are kept. Confirm the changed files again to continue.
+- Late save and reload responses no longer replace newer edits or update a reopened file. Unsaved drafts remain available in memory after a disconnect and are lost on exit.
+
+### Compatibility and verification
+- New uploads request restricted permissions (`0600`) for the staging file. Check the final permissions if other users need access. A server that cannot provide the required verification may block an overwrite.
+- Seven Windows desktop checks remain pending, covering window close and exit prompts, offline drafts, edits during batch saves, and conflicts across sessions with the same name.
 
 ---
 
@@ -63,6 +80,7 @@ Initial public open-source release of **NextShell** under **GPL-3.0-only**.
 
 ---
 
-[Unreleased]: https://github.com/korty258/NextShell/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/korty258/NextShell/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/korty258/NextShell/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/korty258/NextShell/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/korty258/NextShell/releases/tag/v0.1.0
