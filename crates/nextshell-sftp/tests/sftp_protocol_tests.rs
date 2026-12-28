@@ -3,7 +3,8 @@
 //! real business files, or personal credentials).
 
 use nextshell_core::{
-    AuthKind, ErrorCode, TransferConflictPayload, TransferConflictResolution, TransferPhase,
+    AuthKind, BackupStatus, ErrorCode, NextShellError, TransferConflictPayload,
+    TransferConflictResolution, TransferPhase,
 };
 use nextshell_sftp::SftpManager;
 use nextshell_terminal::{SshConnectParams, SshSession};
@@ -22,10 +23,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 // -------- Fault Injection Controls --------
+
+const TEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const TEST_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PartWritePause {
+    reached: oneshot::Sender<String>,
+    resume: oneshot::Receiver<()>,
+}
 
 #[derive(Default)]
 struct FaultConfig {
@@ -41,6 +51,8 @@ struct FaultConfig {
     same_meta_mutate_on_stage_close: Mutex<Option<(String, Vec<u8>)>>,
     /// Replaces `.part` content right after close handle finishes (F01-T01 / F01-T03).
     replace_part_on_close_with: Mutex<Option<Vec<u8>>>,
+    /// Pauses the first staging write after storing its bytes and before acknowledging it.
+    part_write_pause: Mutex<Option<PartWritePause>>,
     /// Drops `uid`/`gid` on `.part` lstat to simulate incomplete metadata (F01-T01).
     drop_incomplete_attrs_on_part: AtomicBool,
     /// Corrupts `.bak` content right after close handle finishes (F01-T02).
@@ -631,20 +643,37 @@ impl SftpHandler for MockSftpHandler {
             }
         }
 
-        let mut fs = self.fs.lock().unwrap();
-        let new_mtime = fs.bump_mtime();
-        let entry = fs
-            .entries
-            .get_mut(&path)
-            .ok_or_else(|| Self::status_err(StatusCode::NoSuchFile, "No such file"))?;
-        let start = offset as usize;
-        let end = start + data.len();
-        if entry.data.len() < end {
-            entry.data.resize(end, 0);
+        {
+            let mut fs = self.fs.lock().unwrap();
+            let new_mtime = fs.bump_mtime();
+            let entry = fs
+                .entries
+                .get_mut(&path)
+                .ok_or_else(|| Self::status_err(StatusCode::NoSuchFile, "No such file"))?;
+            let start = offset as usize;
+            let end = start + data.len();
+            if entry.data.len() < end {
+                entry.data.resize(end, 0);
+            }
+            entry.data[start..end].copy_from_slice(&data);
+            entry.mtime = new_mtime;
         }
-        entry.data[start..end].copy_from_slice(&data);
-        entry.mtime = new_mtime;
         h.bytes_written += data.len();
+
+        if path.ends_with(".part") {
+            let pause = self.faults.part_write_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.reached.send(path).map_err(|_| {
+                    Self::status_err(StatusCode::Failure, "Staging write observer dropped")
+                })?;
+                timeout(TEST_SYNC_TIMEOUT, pause.resume)
+                    .await
+                    .map_err(|_| {
+                        Self::status_err(StatusCode::Failure, "Staging write release timed out")
+                    })?
+                    .map_err(|_| Self::status_err(StatusCode::Failure, "Staging write release dropped"))?;
+            }
+        }
         Ok(Self::ok_status(id))
     }
 
@@ -1926,57 +1955,105 @@ async fn a03_t03_t04_t12_download_cancel_disconnect_and_recursive_conflict() {
 
 #[tokio::test]
 async fn f01_t01_cancel_never_deletes_externally_replaced_or_unverified_file() {
-    let srv = TestServer::start().await;
     let tmp = tempdir().unwrap();
     let local_file = tmp.path().join("big_new.bin");
     let src_bytes = vec![b'S'; 512 * 1024];
     std::fs::write(&local_file, &src_bytes).unwrap();
+    let local_path = local_file.to_str().unwrap();
+    let target = "/work/big_new.bin";
 
-    // Case 1: Cancel during staging, replace `.part` on close with same-UID external file `OTHER`
-    srv.faults.write_delay_ms.store(15, Ordering::Relaxed);
-    *srv.faults.replace_part_on_close_with.lock().unwrap() = Some(b"OTHER".to_vec());
-    let ssh = srv.connect().await;
-    let mgr = Arc::new(SftpManager::new());
+    // Case 1 replaces the staging file on close. Case 2 omits uid/gid during cleanup.
+    for (transfer_id, replacement) in [
+        ("f01-t01-a", Some(b"OTHER".as_slice())),
+        ("f01-t01-b", None),
+    ] {
+        let srv = TestServer::start().await;
+        let mgr = SftpManager::new();
+        let ssh = srv.connect().await;
+        *srv.faults.replace_part_on_close_with.lock().unwrap() = replacement.map(<[u8]>::to_vec);
+        srv.faults
+            .drop_incomplete_attrs_on_part
+            .store(replacement.is_none(), Ordering::Relaxed);
+        let (reached, write_reached) = oneshot::channel();
+        let (release_write, resume) = oneshot::channel();
+        *srv.faults.part_write_pause.lock().unwrap() = Some(PartWritePause { reached, resume });
 
-    let m_c = mgr.clone();
-    let cancel_t = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        m_c.cancel_transfer("f01-t01-a").await;
-    });
-    let err = mgr
-        .upload_path("t1", &ssh, "f01-t01-a", local_file.to_str().unwrap(), "/work", |_| {})
-        .await
-        .unwrap_err();
-    cancel_t.await.unwrap();
-    assert_eq!(err.error_code(), Some(&ErrorCode::TransferCancelled));
-    assert!(!srv.fs.lock().unwrap().exists("/work/big_new.bin"));
-    // External replacement `OTHER` MUST have received ZERO delete requests!
-    assert!(
-        srv.faults.remove_calls.lock().unwrap().is_empty(),
-        "must not delete externally replaced file: {:?}",
-        *srv.faults.remove_calls.lock().unwrap()
-    );
-    let parts = srv.fs.lock().unwrap().list_sidecars("/work", ".part");
-    assert_eq!(parts.len(), 1);
-    assert_eq!(srv.fs.lock().unwrap().file_bytes(&parts[0]).unwrap(), b"OTHER");
-
-    // Case 2: Incomplete metadata (missing uid/gid on lstat) -> ZERO deletions & residue disclosed
-    srv.faults.write_delay_ms.store(15, Ordering::Relaxed);
-    srv.faults.drop_incomplete_attrs_on_part.store(true, Ordering::Relaxed);
-    srv.faults.remove_calls.lock().unwrap().clear();
-    let m_c2 = mgr.clone();
-    let cancel_t2 = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        m_c2.cancel_transfer("f01-t01-b").await;
-    });
-    let err2 = mgr
-        .upload_path("t1", &ssh, "f01-t01-b", local_file.to_str().unwrap(), "/work", |_| {})
-        .await
-        .unwrap_err();
-    cancel_t2.await.unwrap();
-    assert_eq!(err2.error_code(), Some(&ErrorCode::TransferCancelled));
-    assert!(srv.faults.remove_calls.lock().unwrap().is_empty());
-    assert!(err2.to_string().contains("保留") || err2.to_string().contains("未删除"));
+        let cancel_during_write = async {
+            let path = timeout(TEST_SYNC_TIMEOUT, write_reached)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{transfer_id}: timed out waiting for the first staging write")
+                })
+                .expect("staging write observer channel closed");
+            assert_eq!(
+                srv.faults.part_open_paths.lock().unwrap().as_slice(),
+                std::slice::from_ref(&path),
+                "{transfer_id}: write must be for the newly created staging file"
+            );
+            let written = {
+                let fs = srv.fs.lock().unwrap();
+                assert!(!fs.exists(target), "{transfer_id}: target created before commit");
+                fs.file_bytes(&path).expect("staging file was not created")
+            };
+            assert!(!written.is_empty() && written.len() < src_bytes.len());
+            assert!(src_bytes.starts_with(&written));
+            assert!(
+                timeout(TEST_SYNC_TIMEOUT, mgr.cancel_transfer(transfer_id))
+                    .await
+                    .expect("timed out registering cancellation while staging write was paused"),
+                "{transfer_id}: cancellation request was not accepted"
+            );
+            release_write
+                .send(())
+                .expect("staging write listener dropped before release");
+            (path, written.len())
+        };
+        let (result, (part_path, first_write_len)) = tokio::join!(
+            timeout(
+                TEST_TRANSFER_TIMEOUT,
+                mgr.upload_path("t1", &ssh, transfer_id, local_path, "/work", |_| {}),
+            ),
+            cancel_during_write
+        );
+        let err = result
+            .expect("timed out waiting for cancelled upload to finish")
+            .unwrap_err();
+        assert_eq!(err.error_code(), Some(&ErrorCode::TransferCancelled));
+        let NextShellError::Business {
+            backup_path, backup_status, cleanup_warning, ..
+        } = err else {
+            panic!("{transfer_id}: expected cancellation with residual details, got {err:?}");
+        };
+        assert_eq!(backup_path.as_deref(), Some(part_path.as_str()));
+        assert_eq!(backup_status, Some(BackupStatus::Unverified));
+        let warning = cleanup_warning.expect("cancellation must report the retained staging file");
+        assert!(warning.contains(&part_path) && warning.contains("已保留未删除"), "{warning}");
+        let removals = srv.faults.remove_calls.lock().unwrap();
+        assert!(removals.is_empty(), "{transfer_id}: unexpected delete requests: {removals:?}");
+        assert!(srv.faults.target_truncate_calls.lock().unwrap().is_empty());
+        assert!(srv.faults.target_write_calls.lock().unwrap().is_empty());
+        let fs = srv.fs.lock().unwrap();
+        assert!(!fs.exists(target), "{transfer_id}: cancellation created the formal target");
+        assert_eq!(
+            fs.list_sidecars("/work", ".part"),
+            std::slice::from_ref(&part_path)
+        );
+        let retained = fs.file_bytes(&part_path).expect("retained staging file missing");
+        if let Some(replacement) = replacement {
+            assert!(
+                srv.faults.replace_part_on_close_with.lock().unwrap().is_none(),
+                "replacement did not run"
+            );
+            assert_eq!(retained, replacement);
+        } else {
+            assert!(
+                warning.contains("属主（uid）缺失") && warning.contains("无法确认归属"),
+                "{warning}"
+            );
+            assert!(retained.len() >= first_write_len && retained.len() < src_bytes.len());
+            assert!(src_bytes.starts_with(&retained), "retained staging bytes changed after cancellation");
+        }
+    }
 }
 
 #[tokio::test]
@@ -2771,6 +2848,90 @@ async fn f03_v01_phase4_refuses_blind_restore_over_external_edit_or_missing_uid_
     assert!(srv3.fs.lock().unwrap().list_sidecars("/work", ".part").is_empty());
 }
 
+struct BatchCancelFile {
+    name: &'static str,
+    original: &'static [u8],
+    uploaded: &'static [u8],
+}
+
+const BATCH_CANCEL_FILES: [BatchCancelFile; 2] = [
+    BatchCancelFile {
+        name: "a_first.txt",
+        original: b"ORIG-A",
+        uploaded: b"NEXT-A",
+    },
+    BatchCancelFile {
+        name: "b_second.txt",
+        original: b"ORIG-B",
+        uploaded: b"NEXT-B",
+    },
+];
+const BATCH_CANCEL_ORIGINAL_MTIME: u32 = 1_700_000_020;
+
+fn batch_cancel_file(name: &str) -> &'static BatchCancelFile {
+    BATCH_CANCEL_FILES
+        .iter()
+        .find(|file| file.name == name)
+        .unwrap_or_else(|| panic!("unexpected batch conflict file: {name}"))
+}
+
+fn assert_batch_cancel_targets(
+    fs: &InMemFs,
+    remote_dir: &str,
+    first: &BatchCancelFile,
+    second: &BatchCancelFile,
+) {
+    assert_ne!(first.name, second.name, "batch conflicts repeated a file");
+    let first_path = format!("{remote_dir}/{}", first.name);
+    let second_path = format!("{remote_dir}/{}", second.name);
+    let committed = fs.entries.get(&first_path).expect("first conflict target missing");
+    let preserved = fs.entries.get(&second_path).expect("second conflict target missing");
+    assert_eq!(committed.data, first.uploaded, "{first_path} must contain the committed upload");
+    assert_eq!(preserved.data, second.original, "{second_path} must keep its original contents");
+    assert_eq!(preserved.mtime, BATCH_CANCEL_ORIGINAL_MTIME, "{second_path} was modified");
+}
+
+fn assert_batch_cancel_backup(fs: &InMemFs, remote_dir: &str, first: &BatchCancelFile) -> String {
+    let backups = fs.list_sidecars(remote_dir, ".bak");
+    let [backup] = backups.as_slice() else {
+        panic!("expected exactly one retained backup, got {backups:?}");
+    };
+    let prefix = format!("{remote_dir}/.{}.nextshell.", first.name);
+    assert!(backup.starts_with(&prefix), "{backup} does not belong to {}", first.name);
+    assert_eq!(
+        fs.file_bytes(backup).as_deref(),
+        Some(first.original),
+        "backup has the wrong contents"
+    );
+    backup.clone()
+}
+
+#[test]
+fn f03_v02_batch_cancel_expectations_follow_both_conflict_orders() {
+    let remote_dir = "/work/both_orders";
+    for (first, second, a_bytes, b_bytes, backup_bytes) in [
+        ("a_first.txt", "b_second.txt", b"NEXT-A", b"ORIG-B", b"ORIG-A"),
+        ("b_second.txt", "a_first.txt", b"ORIG-A", b"NEXT-B", b"ORIG-B"),
+    ] {
+        let mut fs = InMemFs::new();
+        for (name, data) in [("a_first.txt", a_bytes), ("b_second.txt", b_bytes)] {
+            fs.entries.insert(
+                format!("{remote_dir}/{name}"),
+                InMemEntry::file(data.to_vec(), 0o600, BATCH_CANCEL_ORIGINAL_MTIME),
+            );
+        }
+        let backup = format!("{remote_dir}/.{first}.nextshell.test.0.bak");
+        fs.entries.insert(
+            backup.clone(),
+            InMemEntry::file(backup_bytes.to_vec(), 0o600, BATCH_CANCEL_ORIGINAL_MTIME),
+        );
+        let first = batch_cancel_file(first);
+        let second = batch_cancel_file(second);
+        assert_batch_cancel_targets(&fs, remote_dir, first, second);
+        assert_eq!(assert_batch_cancel_backup(&fs, remote_dir, first), backup);
+    }
+}
+
 #[tokio::test]
 async fn f03_v02_fstat_failure_and_batch_cancel_preserve_residual_details() {
     let tmp = tempdir().unwrap();
@@ -2873,74 +3034,117 @@ async fn f03_v02_fstat_failure_and_batch_cancel_preserve_residual_details() {
     // Subcase B: Batch first file commits with residual `.bak`, second file cancels -> residual preserved!
     let folder = tmp.path().join("batch_f03_v02");
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("a_first.txt"), b"NEXT-A").unwrap();
-    std::fs::write(folder.join("b_second.txt"), b"NEXT-B").unwrap();
+    let local_dir = folder.to_str().unwrap();
+    let remote_dir = "/work/batch_f03_v02";
+    let transfer_id = "f03-v02-batch-cancel";
     let srv2 = TestServer::start().await;
-    srv2.fs.lock().unwrap().entries.insert("/work/batch_f03_v02".into(), InMemEntry::dir());
-    srv2.fs.lock().unwrap().entries.insert(
-        "/work/batch_f03_v02/a_first.txt".into(),
-        InMemEntry::file(b"ORIG-A".to_vec(), 0o600, 1_700_000_020),
-    );
-    srv2.fs.lock().unwrap().entries.insert(
-        "/work/batch_f03_v02/b_second.txt".into(),
-        InMemEntry::file(b"ORIG-B".to_vec(), 0o600, 1_700_000_020),
-    );
+    {
+        let mut fs = srv2.fs.lock().unwrap();
+        fs.entries.insert(remote_dir.into(), InMemEntry::dir());
+        for file in &BATCH_CANCEL_FILES {
+            std::fs::write(folder.join(file.name), file.uploaded).unwrap();
+            fs.entries.insert(
+                format!("{remote_dir}/{}", file.name),
+                InMemEntry::file(file.original.to_vec(), 0o600, BATCH_CANCEL_ORIGINAL_MTIME),
+            );
+        }
+    }
     srv2.faults.deny_remove_bak.store(true, Ordering::Relaxed);
     let ssh2 = srv2.connect().await;
     let (cf_tx, mut cf_rx) = mpsc::unbounded_channel::<TransferConflictPayload>();
-    let m_r = mgr.clone();
-    let t = tokio::spawn(async move {
-        let cf1 = cf_rx.recv().await.unwrap();
-        m_r.resolve_transfer_conflict(
-            &cf1.tab_id,
-            &cf1.transfer_id,
-            &cf1.conflict_id,
-            TransferConflictResolution::Overwrite {
-                apply_to_remaining: false,
-            },
+    let identify = |conflict: &TransferConflictPayload| {
+        let file = batch_cancel_file(&conflict.file_name);
+        assert_eq!(conflict.tab_id, "t2");
+        assert_eq!(conflict.transfer_id, transfer_id);
+        assert_eq!(conflict.direction, "upload");
+        assert_eq!(conflict.local_path, local_dir);
+        assert_eq!(conflict.remote_path, format!("{remote_dir}/{}", file.name));
+        file
+    };
+    let resolve = async {
+        let cf1 = timeout(TEST_SYNC_TIMEOUT, cf_rx.recv())
+            .await
+            .expect("timed out waiting for the first batch conflict")
+            .expect("first batch conflict missing");
+        let first = identify(&cf1);
+        assert!(
+            mgr.resolve_transfer_conflict(
+                &cf1.tab_id,
+                &cf1.transfer_id,
+                &cf1.conflict_id,
+                TransferConflictResolution::Overwrite { apply_to_remaining: false },
+            ),
+            "first batch conflict did not accept Overwrite"
         );
-        let cf2 = cf_rx.recv().await.unwrap();
-        m_r.resolve_transfer_conflict(
-            &cf2.tab_id,
-            &cf2.transfer_id,
-            &cf2.conflict_id,
-            TransferConflictResolution::Cancel,
+
+        let cf2 = timeout(TEST_SYNC_TIMEOUT, cf_rx.recv())
+            .await
+            .expect("timed out waiting for the second batch conflict")
+            .expect("second batch conflict missing");
+        let second = identify(&cf2);
+        assert_ne!(cf1.conflict_id, cf2.conflict_id);
+        println!("batch conflict order: {} -> {}", cf1.remote_path, cf2.remote_path);
+        let backup = {
+            let fs = srv2.fs.lock().unwrap();
+            assert_batch_cancel_targets(&fs, remote_dir, first, second);
+            assert_batch_cancel_backup(&fs, remote_dir, first)
+        };
+        assert!(
+            mgr.resolve_transfer_conflict(
+                &cf2.tab_id,
+                &cf2.transfer_id,
+                &cf2.conflict_id,
+                TransferConflictResolution::Cancel,
+            ),
+            "second batch conflict did not accept Cancel"
         );
-    });
+        (first, second, backup, cf1.remote_path)
+    };
     let mut term2 = None;
-    let err2 = mgr
-        .upload_path("t2", &ssh2, "f03-v02-batch-cancel", folder.to_str().unwrap(), "/work", |p| {
-            if let Some(c) = p.conflict.clone() {
-                let _ = cf_tx.send(c);
-            }
-            if p.done {
-                term2 = Some(p);
-            }
-        })
-        .await
-        .unwrap_err();
-    t.await.unwrap();
-    assert_eq!(err2.error_code(), Some(&ErrorCode::TransferCancelled));
-    match err2 {
-        nextshell_core::NextShellError::Business {
-            backup_path,
-            backup_status,
-            cleanup_warning,
-            ..
-        } => {
-            assert!(backup_path.is_some(), "cancel err must preserve first file backup_path");
-            assert_eq!(backup_status, Some(nextshell_core::BackupStatus::Unverified));
-            assert!(cleanup_warning.is_some());
+    let mut conflict_count = 0;
+    let upload = mgr.upload_path("t2", &ssh2, transfer_id, local_dir, "/work", |p| {
+        if let Some(conflict) = p.conflict.clone() {
+            conflict_count += 1;
+            assert!(conflict_count <= 2, "unexpected third conflict: {conflict:?}");
+            cf_tx.send(conflict).expect("batch conflict observer dropped");
         }
-        other => panic!("expected Business TransferCancelled with residual details, got {other:?}"),
-    }
+        if p.done {
+            assert!(term2.is_none(), "unexpected second terminal event");
+            term2 = Some(p);
+        }
+    });
+    let (result, (first, second, backup, committed_path)) =
+        tokio::join!(timeout(TEST_TRANSFER_TIMEOUT, upload), resolve);
+    let err2 = result.expect("timed out waiting for batch cancellation").unwrap_err();
+    assert_eq!(conflict_count, 2);
+    assert_eq!(err2.error_code(), Some(&ErrorCode::TransferCancelled));
+    let NextShellError::Business {
+        backup_path, backup_status, cleanup_warning, ..
+    } = err2 else {
+        panic!("expected Business TransferCancelled with residual details, got {err2:?}");
+    };
+    assert_eq!(backup_path.as_deref(), Some(backup.as_str()));
+    assert_eq!(backup_status, Some(BackupStatus::Unverified));
+    assert!(cleanup_warning.as_deref().is_some_and(|warning| warning.contains(&backup)));
     let term2 = term2.expect("terminal cancel event");
     assert_eq!(term2.phase, Some(TransferPhase::Cancelled));
-    assert!(term2.backup_path.is_some());
-    assert_eq!(term2.backup_status, Some(nextshell_core::BackupStatus::Unverified));
-    assert!(term2.cleanup_warning.is_some());
-    assert_eq!(srv2.fs.lock().unwrap().file_bytes("/work/batch_f03_v02/a_first.txt").unwrap(), b"NEXT-A");
-    assert_eq!(srv2.fs.lock().unwrap().file_bytes("/work/batch_f03_v02/b_second.txt").unwrap(), b"ORIG-B");
+    assert!(term2.cancelled);
+    assert_eq!(term2.error_code, Some(ErrorCode::TransferCancelled));
+    assert_eq!(term2.backup_path, backup_path);
+    assert_eq!(term2.backup_status, backup_status);
+    assert_eq!(term2.cleanup_warning, cleanup_warning);
+    let stats = term2.stats.expect("terminal cancellation stats");
+    assert_eq!((stats.total_files, stats.succeeded, stats.cancelled), (2, 1, 1));
+    assert_eq!(
+        srv2.faults.target_truncate_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&committed_path),
+        "only the first target may be truncated for overwrite"
+    );
+    let writes = srv2.faults.target_write_calls.lock().unwrap();
+    assert!(!writes.is_empty() && writes.iter().all(|path| path == &committed_path), "{writes:?}");
+    let fs = srv2.fs.lock().unwrap();
+    assert_batch_cancel_targets(&fs, remote_dir, first, second);
+    assert_eq!(assert_batch_cancel_backup(&fs, remote_dir, first), backup);
 }
 
 // -------- F04 Permanent Regression Tests (F04-V01) --------
