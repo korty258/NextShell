@@ -1,0 +1,74 @@
+name: macOS Compatibility
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - 'crates/**'
+      - index.html
+      - package.json
+      - package-lock.json
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'tools/ipdb-installer/**'
+      - tsconfig.json
+      - vite.config.ts
+      - vitest.config.ts
+      - '!**/*.md'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - 'crates/**'
+      - index.html
+      - package.json
+      - package-lock.json
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'tools/ipdb-installer/**'
+      - tsconfig.json
+      - vite.config.ts
+      - vitest.config.ts
+      - '!**/*.md'
+  workflow_dispatch:
+  schedule:
+    - cron: '30 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: Rust Clippy & Test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - name: Verify Rust toolchain versions
+        shell: bash
+        run: |
+          rustc_version=$(rustc --version)
+          printf '%s\n' "$rustc_version"
+          cargo --version
+          cargo clippy --version
+          if [[ "$rustc_version" != "rustc 1.100.1 "* ]]; then
+            echo "Expected Rust 1.100.1" >&2
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
