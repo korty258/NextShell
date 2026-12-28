@@ -28,9 +28,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
+      - name: Verify Rust toolchain versions
+        shell: bash
+        run: |
+          rustc_version=$(rustc --version)
+          printf '%s\n' "$rustc_version"
+          cargo --version
+          cargo clippy --version
+          if [[ "$rustc_version" != "rustc 1.100.1 "* ]]; then
+            echo "Expected Rust 1.100.1" >&2
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22

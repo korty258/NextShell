@@ -15,7 +15,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Verify Rust toolchain versions
+        shell: bash
+        run: |
+          rustc_version=$(rustc --version)
+          printf '%s\n' "$rustc_version"
+          cargo --version
+          if [[ "$rustc_version" != "rustc 1.100.1 "* ]]; then
+            echo "Expected Rust 1.100.1" >&2
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22
