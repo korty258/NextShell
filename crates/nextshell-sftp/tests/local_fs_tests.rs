@@ -1,9 +1,9 @@
 use nextshell_core::ErrorCode;
 use nextshell_sftp::{
     cleanup_owned_temp_file, commit_temp_file, create_unique_temp_file, format_unique_temp_path,
-    inspect_local_target, normalize_local_path_key, LocalTargetLockRegistry, LocalTargetState,
+    inspect_local_target, LocalTargetLockRegistry, LocalTargetState,
 };
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use tempfile::tempdir;
@@ -94,6 +94,8 @@ fn a03_t09_local_lock_registry_blocks_same_target_with_normalized_paths() {
 
     #[cfg(windows)]
     {
+        use nextshell_sftp::normalize_local_path_key;
+
         let upper = Path::new(&p1.to_string_lossy().to_uppercase()).to_path_buf();
         let slash = Path::new(&p1.to_string_lossy().replace('\\', "/")).to_path_buf();
         assert_eq!(normalize_local_path_key(&p1), normalize_local_path_key(&upper));
@@ -165,6 +167,7 @@ fn a03_rejects_overwriting_directory_target() {
 #[cfg(windows)]
 #[test]
 fn a03_t06_windows_exclusive_locked_target_preserves_original_file() {
+    use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
 
     let dir = tempdir().unwrap();
