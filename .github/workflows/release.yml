@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-windows:
@@ -22,32 +22,25 @@ jobs:
           cache: npm
       - run: npm ci
 
-      - name: Build Lite Edition (without IP databases)
-        run: npm run build:lite
-
-      - name: Stage Lite artifact
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          $lite = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
-          Copy-Item $lite.FullName "dist-release/$($lite.BaseName -replace '-setup$', '-lite-setup').exe"
-          Copy-Item target/release/nextshell-desktop.exe "dist-release/NextShell-x64-portable.exe"
-
-      - name: Download Domestic & Global Offline IP Databases
+      - name: Download pinned Full databases
         shell: pwsh
         run: ./scripts/download-ipdb.ps1
 
-      - name: Build Full Edition (with bundled ip2region + DB-IP Lite)
-        run: npm run build:full
-
-      - name: Stage Full artifact
+      - name: Build and verify the tagged Windows artifacts
         shell: pwsh
         run: |
-          $full = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
-          Copy-Item $full.FullName "dist-release/$($full.BaseName -replace '-setup$', '-full-ipdb-setup').exe"
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Select the release tag when dispatching this workflow.' }
+          $out = Join-Path $env:RUNNER_TEMP "nextshell-release-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          ./scripts/build-windows-release.ps1 -OutDir $out -Tag $env:GITHUB_REF_NAME
+          Copy-Item -LiteralPath 'docs/releases/THIRD-PARTY-NOTICES.txt' -Destination $out
+          "NEXTSHELL_RELEASE_DIR=$out" >> $env:GITHUB_ENV
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: nextshell-windows-x64
-          path: dist-release/*
+          if-no-files-found: error
+          path: |
+            ${{ env.NEXTSHELL_RELEASE_DIR }}/NextShell_*_x64-*.exe
+            ${{ env.NEXTSHELL_RELEASE_DIR }}/SHA256SUMS.txt
+            ${{ env.NEXTSHELL_RELEASE_DIR }}/THIRD-PARTY-NOTICES.txt

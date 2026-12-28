@@ -75,6 +75,14 @@ Download prebuilt Windows x64 binaries from the [GitHub Releases](https://github
 
 > Every official release publishes **SHA-256 checksums** for all artifacts so you can verify file integrity before running.
 
+**Switching editions on Windows with v0.1.3**
+
+Save your work, close NextShell, and back up any databases you added or replaced. Run the v0.1.3 installer directly in the existing folder. A previously released Full uninstaller can still delete files by name if you run it separately.
+
+Lite includes no databases. It can still load files left in `ipdb` or selected in Settings. Full adds missing files only. During interactive Lite installation or v0.1.3 uninstallation, each verified release match gets a separate prompt. Choose **No** (default) to keep it. An identical download may be your own copy. Choosing **Yes** removes that file only.
+
+Silent, passive and update modes keep existing databases. Retaining both original files takes about 130 MiB. Custom files stay in place. If a file is locked, linked or cannot be verified, check installation details and the folder before assuming any space was freed. If you chose removal and the file remains, close applications using it and verify your backup before retrying.
+
 ---
 
 ## Security & Privacy
@@ -132,7 +140,7 @@ Global app shortcuts use `Ctrl+Shift+*` so standard terminal keys (`Ctrl+C`, `Ct
 
 ```bash
 # 1. Install frontend dependencies
-npm install
+npm ci
 
 # 2. Run strict Rust lints & full workspace unit tests
 cargo clippy --workspace --all-targets -- -D warnings
@@ -148,9 +156,15 @@ npm run tauri dev
 # 5. Build Windows Lite installer (no bundled IP databases)
 npm run build:lite
 
-# 6. Download offline IP databases and build Windows Full installer
+# 6. Fetch and verify the pinned offline IP databases, then build Full
 ./scripts/download-ipdb.ps1
 npm run build:full
+```
+
+To stage both installers, the portable executable, and checksums, use the Windows release script after downloading the pinned databases.
+
+```powershell
+pwsh -File scripts/build-windows-release.ps1 -OutDir target/release-candidates/v0.1.3 -Tag v0.1.3
 ```
 
 ---
@@ -158,6 +172,7 @@ npm run build:full
 ## Documentation & Releases
 
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md) | [更新日志（中文）](CHANGELOG.zh-CN.md)
+- [v0.1.3 release notes and SHA-256 verification](docs/releases/v0.1.3.md)
 - **Release Notes Standard**: [docs/RELEASE_NOTES_GUIDE.md](docs/RELEASE_NOTES_GUIDE.md)
 - **Release Template**: [.github/RELEASE_TEMPLATE.md](.github/RELEASE_TEMPLATE.md)
 
@@ -165,7 +180,7 @@ npm run build:full
 
 ## Third-Party Data Attribution (Full Edition)
 
-- Domestic IP Geolocation Data: **[ip2region](https://github.com/lionsoul2014/ip2region)** (`ip2region.xdb`), licensed under **Apache License 2.0**.
+- Domestic IP geolocation data comes from **ip2region** (`ip2region.xdb`). The pinned upstream revision offers **Apache-2.0 or MIT**. [Upstream license](https://github.com/lionsoul2014/ip2region/blob/f1781b7f9b7a17c96246433d83804404f0a22120/LICENSE.md)
 - Global IP Geolocation Data: **IP Geolocation by [DB-IP](https://db-ip.com)** (`dbip-city-lite.mmdb`), licensed under **Creative Commons Attribution 4.0 International (CC BY 4.0)**.
 
 ## License

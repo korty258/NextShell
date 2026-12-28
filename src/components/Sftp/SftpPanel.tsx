@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -55,6 +55,12 @@ function joinPath(dir: string, name: string): string {
   return `${dir.replace(/\/+$/, "")}/${name}`;
 }
 
+type DropProtection = Pick<ReturnType<typeof useAppStore.getState>, "editorGuardRequest" | "pendingConflicts">;
+
+function isNativeDropBlocked(state: DropProtection) {
+  return Boolean(state.editorGuardRequest || state.pendingConflicts.length);
+}
+
 export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
   const sftpHeight = useAppStore((s) => s.sftpHeight);
   const setSftpHeight = useAppStore((s) => s.setSftpHeight);
@@ -69,6 +75,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
   const enqueueDownload = useAppStore((s) => s.enqueueDownload);
   const openRemoteEditorFile = useAppStore((s) => s.openRemoteEditorFile);
   const showToast = useAppStore((s) => s.showToast);
+  const nativeDropBlocked = useAppStore(isNativeDropBlocked);
 
   const [currentPath, setCurrentPath] = useState<string>("");
   const [pathInput, setPathInput] = useState<string>("");
@@ -156,7 +163,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
   useEffect(() => {
     if (!contextMenu) return;
     const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (!sectionRef.current?.closest("[inert]") && menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setContextMenu(null);
       }
     };
@@ -170,6 +177,10 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
       window.removeEventListener("keydown", onKey);
     };
   }, [contextMenu]);
+
+  useLayoutEffect(() => {
+    if (nativeDropBlocked) setDragOver(false);
+  }, [nativeDropBlocked]);
 
   // Drag & drop files/folders from OS Explorer directly into SFTP panel (bounds-checked)
   useEffect(() => {
@@ -189,6 +200,11 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({ tabId }) => {
     void getCurrentWebview()
       .onDragDropEvent((event) => {
         if (disposed) return;
+        // Native webview events do not pass through the DOM's inert background.
+        if (isNativeDropBlocked(useAppStore.getState())) {
+          setDragOver(false);
+          return;
+        }
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setDragOver(isInsideSftpPanel(event.payload.position));
         } else if (event.payload.type === "leave") {

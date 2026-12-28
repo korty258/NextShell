@@ -1254,6 +1254,61 @@ describe("A04 unified editor unsaved guard", () => {
     expect(useAppStore.getState().editorGuardRequest!.affectedKeys).toContain(b2.key);
   });
 
+  // The UI now blocks background typing. Keep exercising asynchronous changes
+  // directly at the Store boundary while the second remote write is pending.
+  it.each(["clean", "new", "already-saved"] as const)(
+    "B01-T07: %s file changes during batch save require fresh approval and only one extra write",
+    async (scenario) => {
+      const a = makeFile("t1", "/a", "a1", "a0", { instanceId: "a" });
+      const b = makeFile("t1", "/b", "b1", "b0", { instanceId: "b" });
+      const c = makeFile(scenario === "new" ? "t2" : "t1", "/c", "c0", "c0", { instanceId: "c" });
+      useAppStore.setState({ editorFiles: scenario === "clean" ? [a, b, c] : [a, b] });
+      const approved = vi.fn();
+      const write = vi.mocked(api.sftpWriteText);
+      const writes = () => write.mock.calls.map(([tab, path, content]) => [tab, path, content]);
+      const first = [["t1", "/a", "a1"], ["t1", "/b", "b1"]];
+      let started!: () => void;
+      const writingB = new Promise<void>((resolve) => { started = resolve; });
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => { release = resolve; });
+      write.mockResolvedValueOnce({ bytes_written: 2, modified_secs: 101 })
+        .mockImplementationOnce(async () => {
+          started();
+          await waiting;
+          return { bytes_written: 2, modified_secs: 102 };
+        })
+        .mockResolvedValueOnce({ bytes_written: 2, modified_secs: 103 });
+
+      const state = useAppStore.getState;
+      state().requestAppExit(approved);
+      const initial = state().editorGuardRequest!.id;
+      const pending = state().resolveEditorGuard("save", initial);
+      await writingB;
+      const target = scenario === "already-saved" ? a : c;
+      const latest = target === a ? "a2" : "c2";
+      if (scenario === "new") useAppStore.setState((s) => ({ editorFiles: [...s.editorFiles, c] }));
+      state().updateEditorContent(target.key, latest);
+      release();
+      await pending;
+
+      const next = state().editorGuardRequest!;
+      expect(next.id).not.toBe(initial);
+      expect(next.affectedKeys).toEqual([target.key]);
+      expect(state().editorFiles.find((f) => f.key === target.key)).toMatchObject({
+        content: latest, originalContent: target === a ? "a1" : "c0",
+      });
+      await state().resolveEditorGuard("discard", initial);
+      await state().resolveEditorGuard("save", initial);
+      expect(writes()).toEqual(first);
+      expect(approved).not.toHaveBeenCalled();
+      await state().resolveEditorGuard("save", next.id);
+      await state().resolveEditorGuard("save", next.id);
+      expect(writes()).toEqual([...first, [target.tabId, target.path, latest]]);
+      expect(approved).toHaveBeenCalledTimes(1);
+      expect(state().editorGuardRequest).toBeNull();
+    }
+  );
+
   // -------- F05 Permanent Regression Test (F05-V01) --------
 
   it("F05-V01: queued dirty file edited mid-batch skips auto-save in both file orders", async () => {

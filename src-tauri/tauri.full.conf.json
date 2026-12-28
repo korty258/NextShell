@@ -1,8 +1,11 @@
 {
+  "build": {
+    "beforeBundleCommand": "node scripts/prepare-nsis.mjs --full"
+  },
   "bundle": {
     "resources": {
-      "../resources/ipdb/*.xdb": "ipdb/",
-      "../resources/ipdb/*.mmdb": "ipdb/"
+      "../resources/ipdb/ip2region.xdb": "ipdb/ip2region.xdb",
+      "../resources/ipdb/dbip-city-lite.mmdb": "ipdb/dbip-city-lite.mmdb"
     }
   }
 }

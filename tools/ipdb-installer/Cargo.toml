@@ -1,0 +1,12 @@
+[package]
+name = "nextshell-ipdb-installer"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+sha2.workspace = true
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"

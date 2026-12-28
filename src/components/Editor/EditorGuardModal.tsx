@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useId } from "react";
 import { AlertTriangle, FileCode2, X } from "lucide-react";
 import { allowedGuardDecisions } from "../../lib/editorGuard";
 import { useAppStore } from "../../store/useAppStore";
@@ -25,32 +25,8 @@ export const EditorGuardModal: React.FC = () => {
   const req = useAppStore((s) => s.editorGuardRequest);
   const editorFiles = useAppStore((s) => s.editorFiles);
   const resolveEditorGuard = useAppStore((s) => s.resolveEditorGuard);
-  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!req) return;
-    const t = window.setTimeout(() => cancelBtnRef.current?.focus(), 20);
-    return () => window.clearTimeout(t);
-  }, [req?.id]);
-
-  useEffect(() => {
-    if (!req) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !req.busy) {
-        e.preventDefault();
-        e.stopPropagation();
-        void resolveEditorGuard("cancel", req.id);
-      } else if (e.key === "Enter" && document.activeElement !== cancelBtnRef.current) {
-        // Prevent accidental Enter from discarding edits or triggering overwrite.
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== "BUTTON") {
-          e.preventDefault();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [req, resolveEditorGuard]);
+  const titleId = useId();
+  const descriptionId = useId();
 
   if (!req) return null;
 
@@ -92,17 +68,21 @@ export const EditorGuardModal: React.FC = () => {
   })();
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 dark:bg-black/70 backdrop-blur-xs p-4">
+    <div className="fixed inset-0 flex items-center justify-center bg-black/55 dark:bg-black/70 backdrop-blur-xs p-4">
       <div
+        data-dialog-request={req.id}
         role="alertdialog"
-        aria-modal="true"
-        className="w-full max-w-xl rounded-xl bg-white dark:bg-[#111827] border border-rose-300 dark:border-rose-700/70 shadow-2xl overflow-hidden"
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
+        aria-busy={req.busy}
+        tabIndex={-1}
+        className="w-full max-w-xl max-h-full overflow-y-auto rounded-xl bg-white dark:bg-[#111827] border border-rose-300 dark:border-rose-700/70 shadow-2xl focus:outline-2 focus:outline-offset-2 focus:outline-sky-500"
       >
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
+            <h3 id={titleId} className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
           </div>
           <button
             disabled={req.busy}
@@ -116,7 +96,7 @@ export const EditorGuardModal: React.FC = () => {
 
         {/* Body */}
         <div className="p-5 space-y-3 text-xs text-slate-700 dark:text-slate-300">
-          <p className="leading-relaxed">{description}</p>
+          <p id={descriptionId} className="leading-relaxed">{description}</p>
 
           {hasOffline && req.action !== "reload-editor-file" && (
             <div className="rounded-md bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/70 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
@@ -125,12 +105,12 @@ export const EditorGuardModal: React.FC = () => {
           )}
 
           {req.errorMessage && (
-            <div className="rounded-md bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/70 px-3 py-2 text-[11px] text-rose-800 dark:text-rose-200">
+            <div role="status" className="rounded-md bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/70 px-3 py-2 text-[11px] text-rose-800 dark:text-rose-200">
               {req.errorMessage}
             </div>
           )}
 
-          <div className="max-h-48 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 divide-y divide-slate-200 dark:divide-slate-800">
+          <div role="region" aria-label="受影响的文件" tabIndex={req.busy ? -1 : 0} className="max-h-48 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 divide-y divide-slate-200 dark:divide-slate-800 focus-visible:outline-2 focus-visible:outline-sky-500">
             {affected.map((f) => {
               const res = req.saveResults?.[f.key];
               const isOffline = f.connectionState !== "connected";
@@ -175,7 +155,8 @@ export const EditorGuardModal: React.FC = () => {
         {/* Footer */}
         <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/80 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
           <button
-            ref={cancelBtnRef}
+            data-dialog-initial-focus
+            data-dialog-escape
             type="button"
             disabled={req.busy}
             onClick={() => void resolveEditorGuard("cancel", req.id)}

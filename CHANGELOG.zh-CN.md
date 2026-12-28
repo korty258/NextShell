@@ -17,6 +17,18 @@
 
 ---
 
+## [0.1.3]
+
+### 数据保护
+
+- 交互升级到 Lite 或使用 v0.1.3 卸载器时，默认保留已核验的原装库，用户可逐个确认移除。
+- Full 补齐缺失的 IP 库并保留已有文件。原地升级跳过旧 Full 卸载器。静默、被动和更新模式保留现有数据库。
+
+### 问题修复
+
+- 编辑保护和传输冲突弹窗将焦点及快捷键限制在当前弹窗，并在关闭前阻止新的后台拖放上传。
+- 主程序或卸载器写入失败时，安装会在处理数据库之前停止。
+
 ## [0.1.2] - 2026-12-22
 
 ### 数据保护
@@ -80,7 +92,8 @@
 
 ---
 
-[Unreleased]: https://github.com/korty258/NextShell/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/korty258/NextShell/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/korty258/NextShell/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/korty258/NextShell/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/korty258/NextShell/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/korty258/NextShell/releases/tag/v0.1.0

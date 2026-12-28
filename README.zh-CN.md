@@ -75,6 +75,14 @@ NextShell 将高频服务器运维工作流集成到一个原生、高速、内�
 
 > 每次正式发版均附带全部产物的 **SHA-256 校验值**，便于下载后核验文件完整性。
 
+**使用 v0.1.3 在 Windows 上切换版本**
+
+请先保存工作、退出 NextShell，并备份自行添加或替换的库，然后用 v0.1.3 安装包直接在原目录升级。单独运行已经发布的旧版 Full 卸载器时，它仍可能按文件名删除自备库。
+
+Lite 不附带数据库，仍可能加载安装目录 `ipdb` 中保留的库或设置中指定的文件。Full 只补齐缺失的库。交互安装 Lite 或使用新版卸载器时，程序会对内容与已核验发行包一致的库逐个询问。默认选“否”保留。自行下载的库也可能与发行包完全相同，选“是”只会移除当前所示文件。
+
+静默、被动和更新模式均保留现有库。保留两份原装库约占 130 MiB。自备异内容文件原样保留。遇到占用、链接或无法核验的文件时，请查看安装详情和实际目录。若选择移除后文件仍在，请先关闭占用程序并确认备份，再重试。
+
 ---
 
 ## 安全与隐私设计
@@ -132,7 +140,7 @@ NextShell 将高频服务器运维工作流集成到一个原生、高速、内�
 
 ```bash
 # 1. 安装前端依赖
-npm install
+npm ci
 
 # 2. 执行严格 Rust 静态检查与全工作区单元测试
 cargo clippy --workspace --all-targets -- -D warnings
@@ -148,9 +156,15 @@ npm run tauri dev
 # 5. 构建 Windows Lite 极简安装包（不含 IP 库）
 npm run build:lite
 
-# 6. 下载国内外离线 IP 库并构建 Windows Full 完整安装包
+# 6. 下载及校验固定版本的离线 IP 库，再构建 Windows Full 安装包
 ./scripts/download-ipdb.ps1
 npm run build:full
+```
+
+下载并核验固定的数据库后，可使用 Windows 发行脚本把两份安装包、便携版和校验清单放入独立目录。
+
+```powershell
+pwsh -File scripts/build-windows-release.ps1 -OutDir target/release-candidates/v0.1.3 -Tag v0.1.3
 ```
 
 ---
@@ -158,6 +172,7 @@ npm run build:full
 ## 相关文档与发版规范
 
 - **更新日志**：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | [English Changelog](CHANGELOG.md)
+- [v0.1.3 发行说明及 SHA-256 校验](docs/releases/v0.1.3.md)
 - **发版说明规范**：[docs/RELEASE_NOTES_GUIDE.md](docs/RELEASE_NOTES_GUIDE.md)
 - **发版说明模板**：[.github/RELEASE_TEMPLATE.md](.github/RELEASE_TEMPLATE.md)
 
@@ -165,7 +180,7 @@ npm run build:full
 
 ## 第三方数据许可声明（Full 完整版）
 
-- 国内 IP 归属地数据：**[ip2region](https://github.com/lionsoul2014/ip2region)**（`ip2region.xdb`），采用 **Apache License 2.0** 协议。
+- 国内 IP 归属地数据来自 **ip2region**（`ip2region.xdb`）。固定的上游版本提供 **Apache-2.0 或 MIT** 许可。[上游许可](https://github.com/lionsoul2014/ip2region/blob/f1781b7f9b7a17c96246433d83804404f0a22120/LICENSE.md)
 - 全球 IP 归属地数据：**IP Geolocation by [DB-IP](https://db-ip.com)**（`dbip-city-lite.mmdb`），采用 **Creative Commons Attribution 4.0 International (CC BY 4.0)** 协议。
 
 ## 开源协议

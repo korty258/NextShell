@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
@@ -24,6 +24,7 @@ import { SessionModal } from "./components/Modals/SessionModal";
 import { HostKeyModal } from "./components/Modals/HostKeyModal";
 import { SettingsModal } from "./components/Modals/SettingsModal";
 import { UnlockVaultModal } from "./components/Modals/UnlockVaultModal";
+import { type ActiveDialog, useDialogIsolation } from "./components/Modals/useDialogIsolation";
 import { useAppStore } from "./store/useAppStore";
 
 export const App: React.FC = () => {
@@ -48,6 +49,24 @@ export const App: React.FC = () => {
   const activeTabId = useAppStore((s) => s.activeTabId);
   const toast = useAppStore((s) => s.toast);
   const clearToast = useAppStore((s) => s.clearToast);
+  const guard = useAppStore((s) => s.editorGuardRequest);
+  const conflictId = useAppStore((s) => s.pendingConflicts[0]?.conflict_id);
+  const conflictBusy = useAppStore((s) => Boolean(conflictId && s.submittingConflictIds[conflictId]));
+  const vaultLocked = useAppStore((s) => s.vaultStatus.locked);
+  const hostKey = useAppStore((s) => s.pendingHostKey);
+  const layersRef = useRef<HTMLDivElement | null>(null);
+
+  // Unlock and fingerprint confirmation are independent of guard saves and conflict IPC.
+  const selected: ActiveDialog | null = guard
+    ? { layer: "editor-guard", requestId: guard.id, busy: guard.busy }
+    : vaultLocked
+    ? { layer: "vault", requestId: "vault" }
+    : hostKey
+    ? { layer: "host-key", requestId: `${hostKey.sessionId}:${hostKey.prompt.fingerprint}` }
+    : conflictId
+    ? { layer: "transfer-conflict", requestId: conflictId, busy: conflictBusy }
+    : null;
+  useDialogIsolation(layersRef, selected);
 
   useEffect(() => {
     void bootstrap();
@@ -71,7 +90,7 @@ export const App: React.FC = () => {
   // Global terminal-safe keyboard shortcuts (Ctrl+Shift+* never steals tmux/bash Ctrl+A..Z)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.ctrlKey || !e.shiftKey || e.altKey) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || !e.ctrlKey || !e.shiftKey || e.altKey) return;
       const key = e.key.toLowerCase();
       if (key === "p") {
         e.preventDefault();
@@ -101,7 +120,7 @@ export const App: React.FC = () => {
 
     void appWindow
       .onCloseRequested((event) => {
-        if (exitApproved) return;
+        if (disposed || exitApproved) return;
         let prevented = false;
         const needsGuard = useAppStore.getState().requestAppExit(() => {
           // If no guard was needed, let Tauri's default close proceed once without destroy().
@@ -146,7 +165,8 @@ export const App: React.FC = () => {
   ).length;
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-[#0b0f17] text-slate-900 dark:text-slate-200 overflow-hidden">
+    <div ref={layersRef} className="isolate h-screen w-screen text-slate-900 dark:text-slate-200">
+    <div data-dialog-layer="workspace" className="relative z-0 h-full w-full flex flex-col bg-slate-50 dark:bg-[#0b0f17] overflow-hidden">
       {/* Top Bar */}
       <header className="h-10 px-3 bg-slate-100 dark:bg-[#0a0e16] border-b border-slate-200 dark:border-slate-800/90 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5">
@@ -250,7 +270,12 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Three-Column Workspace */}
-      <main className="flex-1 min-h-0 flex overflow-hidden">
+      <main
+        data-workspace-focus
+        tabIndex={-1}
+        aria-label="工作区"
+        className="flex-1 min-h-0 flex overflow-hidden focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-500"
+      >
         {sidebarOpen && <Sidebar />}
         <TerminalWorkspace />
         {monitorOpen && <MonitorPanel />}
@@ -298,17 +323,27 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Modals & Inline Code Editor */}
-      <CodeEditorModal />
-      <TransferManagerModal />
+      <div data-workspace-overlays>
+        <CodeEditorModal />
+        <TransferManagerModal />
+        <NetworkToolboxModal />
+        <CommandPalette />
+        <SessionModal />
+        <SettingsModal />
+      </div>
+    </div>
+    <div data-dialog-layer="transfer-conflict" className={selected?.layer === "transfer-conflict" ? "relative z-20" : "relative z-10"}>
       <TransferConflictModal />
-      <EditorGuardModal />
-      <NetworkToolboxModal />
-      <CommandPalette />
-      <SessionModal />
+    </div>
+    <div data-dialog-layer="host-key" className={selected?.layer === "host-key" ? "relative z-20" : "relative z-10"}>
       <HostKeyModal />
-      <SettingsModal />
+    </div>
+    <div data-dialog-layer="vault" className={selected?.layer === "vault" ? "relative z-20" : "relative z-10"}>
       <UnlockVaultModal />
+    </div>
+    <div data-dialog-layer="editor-guard" className={selected?.layer === "editor-guard" ? "relative z-20" : "relative z-10"}>
+      <EditorGuardModal />
+    </div>
     </div>
   );
 };

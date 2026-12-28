@@ -17,6 +17,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.1.3]
+
+### Data protection
+
+- During interactive Lite upgrades and v0.1.3 uninstalls, verified release databases are kept by default. Users can explicitly remove one matching file at a time.
+- Full fills in missing IP databases and keeps existing copies. In-place upgrades avoid running the old Full uninstaller. Silent, passive, and update modes keep existing databases.
+
+### Fixed
+
+- Editing and transfer-conflict dialogs keep keyboard focus and shortcuts in the active dialog and block new background drag-and-drop uploads until the dialog closes.
+- The installer stops when it cannot write the application or uninstaller, before processing databases.
+
 ## [0.1.2] - 2026-12-22
 
 ### Data protection
@@ -80,7 +92,8 @@ Initial public open-source release of **NextShell** under **GPL-3.0-only**.
 
 ---
 
-[Unreleased]: https://github.com/korty258/NextShell/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/korty258/NextShell/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/korty258/NextShell/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/korty258/NextShell/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/korty258/NextShell/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/korty258/NextShell/releases/tag/v0.1.0

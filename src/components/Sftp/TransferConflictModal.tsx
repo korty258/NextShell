@@ -1,51 +1,43 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, FileWarning, X } from "lucide-react";
 import { formatBytes, formatMtime } from "../../lib/ipc";
 import { validateRemoteEntryName } from "../../lib/editorGuard";
 import { useAppStore } from "../../store/useAppStore";
+import type { TransferConflictPayload } from "../../types";
+import { isComposingKey } from "../Modals/useDialogIsolation";
 
 export const TransferConflictModal: React.FC = () => {
   const pendingConflicts = useAppStore((s) => s.pendingConflicts);
-  const submittingConflictIds = useAppStore((s) => s.submittingConflictIds);
+  const conflict = pendingConflicts[0];
+  if (!conflict) return null;
+  return <TransferConflict key={conflict.conflict_id} conflict={conflict} queueLength={pendingConflicts.length} />;
+};
+
+interface TransferConflictProps {
+  conflict: TransferConflictPayload;
+  queueLength: number;
+}
+
+const TransferConflict: React.FC<TransferConflictProps> = ({ conflict, queueLength }) => {
+  const isSubmitting = useAppStore((s) => Boolean(s.submittingConflictIds[conflict.conflict_id]));
   const transfers = useAppStore((s) => s.transfers);
   const tabs = useAppStore((s) => s.tabs);
   const resolveTransferConflict = useAppStore((s) => s.resolveTransferConflict);
-
-  const conflict = pendingConflicts[0] ?? null;
   const [saveAsMode, setSaveAsMode] = useState(false);
-  const [newName, setNewName] = useState("");
+  const [newName, setNewName] = useState(conflict.file_name);
   const [nameError, setNameError] = useState<string | null>(null);
   const [applyRemaining, setApplyRemaining] = useState(false);
-  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const composing = useRef(false);
+  const titleId = useId();
+  const descriptionId = useId();
+  const nameId = useId();
 
-  useEffect(() => {
-    if (!conflict) return;
-    setSaveAsMode(false);
-    setNewName(conflict.file_name);
-    setNameError(null);
-    setApplyRemaining(false);
-    // Focus safe "Cancel" button by default so accidental Enter never overwrites.
-    const t = window.setTimeout(() => cancelBtnRef.current?.focus(), 20);
-    return () => window.clearTimeout(t);
-  }, [conflict?.conflict_id]);
-
-  useEffect(() => {
-    if (!conflict) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        void resolveTransferConflict(conflict, { action: "cancel" });
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [conflict, resolveTransferConflict]);
-
-  if (!conflict) return null;
+  useLayoutEffect(() => {
+    if (saveAsMode) nameInputRef.current?.focus();
+  }, [saveAsMode]);
 
   const isUpload = conflict.direction === "upload";
-  const isSubmitting = Boolean(submittingConflictIds[conflict.conflict_id]);
 
   // R01-P1-03: Bind host identity strictly from the owning transfer / tab_id (NEVER activeTabId!).
   const ownerTask = transfers.find(
@@ -74,11 +66,15 @@ export const TransferConflictModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 dark:bg-black/70 backdrop-blur-xs p-4">
+    <div className="fixed inset-0 flex items-center justify-center bg-black/55 dark:bg-black/70 backdrop-blur-xs p-4">
       <div
+        data-dialog-request={conflict.conflict_id}
         role="alertdialog"
-        aria-modal="true"
-        className="w-full max-w-lg rounded-xl bg-white dark:bg-[#111827] border border-amber-300 dark:border-amber-700/70 shadow-2xl overflow-hidden"
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
+        aria-busy={isSubmitting}
+        tabIndex={-1}
+        className="w-full max-w-lg max-h-full overflow-y-auto rounded-xl bg-white dark:bg-[#111827] border border-amber-300 dark:border-amber-700/70 shadow-2xl focus:outline-2 focus:outline-offset-2 focus:outline-sky-500"
       >
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
@@ -88,7 +84,7 @@ export const TransferConflictModal: React.FC = () => {
             ) : (
               <FileWarning className="w-4 h-4 shrink-0" />
             )}
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <h3 id={titleId} className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               {conflict.target_changed
                 ? isUpload
                   ? "远端文件已变化，需要重新确认"
@@ -97,9 +93,9 @@ export const TransferConflictModal: React.FC = () => {
                 ? "远端文件已存在"
                 : "本地文件已存在"}
             </h3>
-            {pendingConflicts.length > 1 && (
+            {queueLength > 1 && (
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                1 / {pendingConflicts.length}
+                1 / {queueLength}
               </span>
             )}
           </div>
@@ -115,7 +111,7 @@ export const TransferConflictModal: React.FC = () => {
 
         {/* Body */}
         <div className="p-5 space-y-3 text-xs text-slate-700 dark:text-slate-300">
-          <p className="leading-relaxed">
+          <p id={descriptionId} className="leading-relaxed">
             {conflict.reason ||
               (isUpload
                 ? "远端文件已存在，覆盖操作将替换原有内容。请选择处理方式。"
@@ -178,20 +174,24 @@ export const TransferConflictModal: React.FC = () => {
 
           {saveAsMode && (
             <div className="space-y-1.5 pt-1">
-              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              <label htmlFor={nameId} className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
                 输入新文件名（另存为）
               </label>
               <div className="flex items-center gap-2">
                 <input
-                  autoFocus
+                  id={nameId}
+                  ref={nameInputRef}
                   disabled={isSubmitting}
                   value={newName}
+                  onCompositionStart={() => { composing.current = true; }}
+                  onCompositionEnd={() => { composing.current = false; }}
+                  onBlur={() => { composing.current = false; }}
                   onChange={(e) => {
                     setNewName(e.target.value);
                     setNameError(null);
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (e.key === "Enter" && !e.repeat && !composing.current && !isComposingKey(e.nativeEvent)) {
                       e.preventDefault();
                       handleConfirmSaveAs();
                     }
@@ -207,9 +207,10 @@ export const TransferConflictModal: React.FC = () => {
                   确定另存
                 </button>
               </div>
-              {nameError && <div className="text-[11px] text-rose-500">{nameError}</div>}
+              {nameError && <div role="status" className="text-[11px] text-rose-500">{nameError}</div>}
             </div>
           )}
+          {isSubmitting && <p role="status" className="text-slate-500">正在提交处理选择…</p>}
 
           {conflict.can_apply_remaining && !saveAsMode && (
             <label className="flex items-center gap-2 pt-1 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer select-none">
@@ -228,7 +229,8 @@ export const TransferConflictModal: React.FC = () => {
         {/* Footer — Cancel focused by default */}
         <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
           <button
-            ref={cancelBtnRef}
+            data-dialog-initial-focus
+            data-dialog-escape
             disabled={isSubmitting}
             type="button"
             onClick={() => void resolveTransferConflict(conflict, { action: "cancel" })}
