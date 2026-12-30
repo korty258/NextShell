@@ -81,9 +81,14 @@ export interface AppPreferences {
   monitor_interval_ms: number;
   copy_on_select: boolean;
   right_click_paste: boolean;
+  smart_ctrl_c: boolean;
+  ctrl_v_paste: boolean;
+  confirm_multiline_paste: boolean;
   ipdata_path: string | null;
   ipdata_global_path: string | null;
 }
+
+export type SettingsPage = "appearance" | "terminal" | "security" | "backup";
 
 export interface VaultStatus {
   locked: boolean;

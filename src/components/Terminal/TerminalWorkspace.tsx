@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Columns2,
   Plus,
@@ -11,6 +11,7 @@ import {
 import { useAppStore } from "../../store/useAppStore";
 import { SftpPanel } from "../Sftp/SftpPanel";
 import { TerminalPane } from "./TerminalPane";
+import { TerminalContextMenu, type TerminalMenuRequest } from "./TerminalContextMenu";
 
 export const TerminalWorkspace: React.FC = () => {
   const tabs = useAppStore((s) => s.tabs);
@@ -19,6 +20,7 @@ export const TerminalWorkspace: React.FC = () => {
   const secondaryTabId = useAppStore((s) => s.secondaryTabId);
   const localShells = useAppStore((s) => s.localShells);
   const sftpOpen = useAppStore((s) => s.sftpOpen);
+  const [terminalMenu, setTerminalMenu] = useState<TerminalMenuRequest | null>(null);
 
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const setSecondaryTab = useAppStore((s) => s.setSecondaryTab);
@@ -28,7 +30,12 @@ export const TerminalWorkspace: React.FC = () => {
   const openSessionModal = useAppStore((s) => s.openSessionModal);
 
   const secondaryTab =
-    splitMode !== "none" ? tabs.find((t) => t.id === secondaryTabId) ?? null : null;
+    splitMode !== "none" && secondaryTabId !== activeTabId
+      ? tabs.find((t) => t.id === secondaryTabId) ?? null
+      : null;
+  const sideBySide = splitMode === "vertical";
+  const mainCell = secondaryTab && sideBySide ? "col-start-1 row-start-1 row-span-2" : "col-start-1 row-start-1";
+  const splitCell = sideBySide ? "col-start-2 row-start-2 border-l border-slate-200 dark:border-slate-800" : "col-start-1 row-start-3";
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const showSftp =
     sftpOpen && activeTab && activeTab.protocol === "ssh" && activeTab.status === "connected";
@@ -166,37 +173,37 @@ export const TerminalWorkspace: React.FC = () => {
         </div>
       ) : (
         <div
-          className={`flex-1 min-h-0 flex relative ${
-            splitMode === "horizontal" ? "flex-col" : "flex-row"
+          className={`flex-1 min-h-0 grid relative ${
+            secondaryTab
+              ? sideBySide
+                ? "grid-cols-2 grid-rows-[auto_minmax(0,1fr)]"
+                : "grid-cols-1 grid-rows-[minmax(0,1fr)_auto_minmax(0,1fr)]"
+              : "grid-cols-1 grid-rows-1"
           }`}
         >
-          {/* Keep all tabs mounted so xterm scrollback survives switching */}
-          <div className="flex-1 min-w-0 min-h-0 relative">
-            {tabs.map((tab) => {
-              const visible = tab.id === activeTabId;
-              return (
-                <div
-                  key={tab.id}
-                  className="absolute inset-0"
-                  style={{ display: visible ? "flex" : "none" }}
-                >
-                  <TerminalPane
-                    tab={tab}
-                    isFocused={visible}
-                    onFocus={() => setActiveTab(tab.id)}
-                  />
-                </div>
-              );
-            })}
-          </div>
+          {/* A session keeps the same xterm and output subscription in either pane. */}
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTabId;
+            const inSplit = tab.id === secondaryTab?.id;
+            return (
+              <div
+                key={tab.id}
+                className={`min-h-0 min-w-0 relative ${inSplit ? splitCell : mainCell}`}
+                style={{ display: isActive || inSplit ? "flex" : "none" }}
+              >
+                <TerminalPane
+                  tab={tab}
+                  isFocused={isActive}
+                  onFocus={() => setActiveTab(tab.id)}
+                  setMenu={setTerminalMenu}
+                />
+              </div>
+            );
+          })}
 
-          {splitMode !== "none" && secondaryTab && (
+          {secondaryTab && (
             <div
-              className={`flex-1 min-w-0 min-h-0 flex flex-col ${
-                splitMode === "vertical"
-                  ? "border-l border-slate-200 dark:border-slate-700/80"
-                  : "border-t border-slate-200 dark:border-slate-700/80"
-              }`}
+              className={`min-w-0 ${sideBySide ? "col-start-2 row-start-1 border-l" : "col-start-1 row-start-2 border-t"} border-slate-200 dark:border-slate-700/80`}
             >
               <div className="h-7 px-2 bg-slate-100 dark:bg-slate-900/90 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-700 dark:text-slate-300 shrink-0">
                 <div className="flex items-center gap-2">
@@ -223,13 +230,6 @@ export const TerminalWorkspace: React.FC = () => {
                   <X className="w-3 h-3" />
                 </button>
               </div>
-              <div className="flex-1 min-h-0 relative">
-                <TerminalPane
-                  tab={secondaryTab}
-                  isFocused={false}
-                  onFocus={() => setActiveTab(secondaryTab.id)}
-                />
-              </div>
             </div>
           )}
         </div>
@@ -237,6 +237,7 @@ export const TerminalWorkspace: React.FC = () => {
 
       {/* Integrated Bottom SFTP Drawer (auto-bound to active SSH session) */}
       {showSftp && activeTab && <SftpPanel tabId={activeTab.id} />}
+      {terminalMenu && <TerminalContextMenu request={terminalMenu} />}
     </div>
   );
 };

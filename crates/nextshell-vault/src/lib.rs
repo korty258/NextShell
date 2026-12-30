@@ -507,9 +507,12 @@ impl VaultStore {
     }
 
     pub fn save_preferences(&mut self, prefs: AppPreferences) -> Result<AppPreferences> {
-        self.file.preferences = prefs.clone();
-        self.save()?;
-        Ok(prefs)
+        let previous = std::mem::replace(&mut self.file.preferences, prefs);
+        if let Err(err) = self.save() {
+            self.file.preferences = previous;
+            return Err(err);
+        }
+        Ok(self.get_preferences())
     }
 
     // --- Encrypted Backup Export / Import ---
@@ -903,6 +906,44 @@ mod tests {
     use super::*;
     use nextshell_core::{AuthKind, Protocol};
     use tempfile::tempdir;
+
+    #[test]
+    fn preference_save_failure_keeps_the_confirmed_settings_in_memory_and_on_disk() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path()).unwrap();
+        let original = store
+            .save_preferences(AppPreferences {
+                font_size: 19,
+                ctrl_v_paste: false,
+                ..store.get_preferences()
+            })
+            .unwrap();
+        let changed = AppPreferences {
+            smart_ctrl_c: false,
+            confirm_multiline_paste: false,
+            ..original.clone()
+        };
+        let blocked_path = dir.path().join(format!("{STORE_FILE}.tmp"));
+        fs::create_dir(&blocked_path).unwrap();
+        assert!(store.save_preferences(changed.clone()).is_err());
+        let snapshot = serde_json::to_value(&original).unwrap();
+        assert_eq!(
+            serde_json::to_value(store.get_preferences()).unwrap(),
+            snapshot
+        );
+        let reopened = VaultStore::open(dir.path()).unwrap();
+        assert_eq!(
+            serde_json::to_value(reopened.get_preferences()).unwrap(),
+            snapshot
+        );
+
+        fs::remove_dir(blocked_path).unwrap();
+        store.save_preferences(changed.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(VaultStore::open(dir.path()).unwrap().get_preferences()).unwrap(),
+            serde_json::to_value(changed).unwrap()
+        );
+    }
 
     #[test]
     fn vault_encrypt_decrypt_and_master_password_rotation() {

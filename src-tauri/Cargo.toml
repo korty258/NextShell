@@ -19,6 +19,7 @@ nextshell-monitor.workspace = true
 nextshell-sftp.workspace = true
 nextshell-net.workspace = true
 tauri.workspace = true
+tauri-plugin-clipboard-manager.workspace = true
 tauri-plugin-dialog.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -34,7 +34,7 @@ NextShell combines a complete daily-driver server operations workflow into a fas
 ### Multi-Tab & Split-Pane Terminal
 - **Local PTY (`portable-pty`)**: Auto-detects PowerShell 7, Windows PowerShell, CMD, Git Bash, WSL, Zsh, and Bash while preserving shell startup arguments.
 - **Pure-Rust Async SSH2 (`russh`)**: Full IPv4 & IPv6 support, password & OpenSSH private key authentication (with native file picker and passphrase support), SHA-256 TOFU host key verification (`known_hosts`), KeepAlive, and dynamic PTY resizing.
-- **Ergonomic UX**: Horizontal & vertical split panes, WebGL rendering, in-terminal scrollback search (`Ctrl+Shift+F`), copy-on-select, right-click paste, and automatic system Light/Dark theme sync with 11 built-in terminal color schemes.
+- **Ergonomic UX**: Horizontal & vertical split panes, WebGL rendering, scrollback search (`Ctrl+Shift+F`), and a shared context menu for SSH and local terminals. Configure copy on select, quick paste, and multiline paste confirmation in **Settings → 终端行为 (Terminal behavior)**.
 
 ### Integrated SFTP File Manager & Online Code Editor
 - **Multiplexed SFTP Channel**: Reuses the active SSH connection with zero extra handshake and automatic session recovery on transport errors.
@@ -75,11 +75,11 @@ Download prebuilt Windows x64 binaries from the [GitHub Releases](https://github
 
 > Every official release publishes **SHA-256 checksums** for all artifacts so you can verify file integrity before running.
 
-**Switching editions on Windows with v0.1.3**
+**Switching editions on Windows**
 
-Save your work, close NextShell, and back up any databases you added or replaced. Run the v0.1.3 installer directly in the existing folder. A previously released Full uninstaller can still delete files by name if you run it separately.
+Save your work, close NextShell, and back up any databases you added or replaced. Run the new installer directly in the existing folder. A previously released Full uninstaller can still delete files by name if you run it separately.
 
-Lite includes no databases. It can still load files left in `ipdb` or selected in Settings. Full adds missing files only. During interactive Lite installation or v0.1.3 uninstallation, each verified release match gets a separate prompt. Choose **No** (default) to keep it. An identical download may be your own copy. Choosing **Yes** removes that file only.
+Lite includes no databases. It can still load files left in `ipdb` or selected in Settings. Full adds missing files only. During interactive Lite installation or uninstallation with the current installer, each verified release match gets a separate prompt. Choose **No** (default) to keep it. An identical download may be your own copy. Choosing **Yes** removes that file only.
 
 Silent, passive and update modes keep existing databases. Retaining both original files takes about 130 MiB. Custom files stay in place. If a file is locked, linked or cannot be verified, check installation details and the folder before assuming any space was freed. If you chose removal and the file remains, close applications using it and verify your backup before retrying.
 
@@ -115,7 +115,9 @@ Silent, passive and update modes keep existing databases. Retaining both origina
 
 ## Keyboard Shortcuts
 
-Global app shortcuts use `Ctrl+Shift+*` so standard terminal keys (`Ctrl+C`, `Ctrl+B` in tmux, `Ctrl+R`/`Ctrl+K` in bash) pass directly to your shell.
+With smart copy enabled, `Ctrl+C` copies selected text and sends an interrupt when there is no selection. With quick paste enabled, `Ctrl+V` reads the Windows clipboard. The terminal also has `Ctrl+Shift+C` for copy and `Ctrl+Shift+V` for paste. By default, pasting text with a line break, including a trailing newline, asks for confirmation first.
+
+Upgrades retain your saved right-click and copy-on-select settings. To switch from quick right-click paste, open **Settings → 终端行为 → 右键行为** and select **打开右键菜单** (Open context menu).
 
 | Shortcut | Action |
 | --- | --- |
@@ -164,7 +166,7 @@ npm run build:full
 To stage both installers, the portable executable, and checksums, use the Windows release script after downloading the pinned databases.
 
 ```powershell
-pwsh -File scripts/build-windows-release.ps1 -OutDir target/release-candidates/v0.1.3 -Tag v0.1.3
+pwsh -File scripts/build-windows-release.ps1 -OutDir target/release-candidates/v0.1.4 -Tag v0.1.4
 ```
 
 ---
@@ -172,6 +174,7 @@ pwsh -File scripts/build-windows-release.ps1 -OutDir target/release-candidates/v
 ## Documentation & Releases
 
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md) | [更新日志（中文）](CHANGELOG.zh-CN.md)
+- [v0.1.4 release notes and SHA-256 verification](docs/releases/v0.1.4.md)
 - [v0.1.3 release notes and SHA-256 verification](docs/releases/v0.1.3.md)
 - **Release Notes Standard**: [docs/RELEASE_NOTES_GUIDE.md](docs/RELEASE_NOTES_GUIDE.md)
 - **Release Template**: [.github/RELEASE_TEMPLATE.md](.github/RELEASE_TEMPLATE.md)

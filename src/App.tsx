@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Sidebar } from "./components/Sidebar/Sidebar";
 import { TerminalWorkspace } from "./components/Terminal/TerminalWorkspace";
+import { TerminalPasteConfirmModal } from "./components/Terminal/TerminalPasteConfirmModal";
 import { MonitorPanel } from "./components/Monitor/MonitorPanel";
 import { CodeEditorModal } from "./components/Editor/CodeEditorModal";
 import { EditorGuardModal } from "./components/Editor/EditorGuardModal";
@@ -23,6 +24,7 @@ import { CommandPalette } from "./components/Modals/CommandPalette";
 import { SessionModal } from "./components/Modals/SessionModal";
 import { HostKeyModal } from "./components/Modals/HostKeyModal";
 import { SettingsModal } from "./components/Modals/SettingsModal";
+import { DisableMultilinePasteModal } from "./components/Modals/DisableMultilinePasteModal";
 import { UnlockVaultModal } from "./components/Modals/UnlockVaultModal";
 import { type ActiveDialog, useDialogIsolation } from "./components/Modals/useDialogIsolation";
 import { useAppStore } from "./store/useAppStore";
@@ -54,6 +56,9 @@ export const App: React.FC = () => {
   const conflictBusy = useAppStore((s) => Boolean(conflictId && s.submittingConflictIds[conflictId]));
   const vaultLocked = useAppStore((s) => s.vaultStatus.locked);
   const hostKey = useAppStore((s) => s.pendingHostKey);
+  const terminalPaste = useAppStore((s) => s.terminalPasteRequest);
+  const disableMultilinePaste = useAppStore((s) => s.disableMultilinePasteRequest);
+  const resolveDisableMultilinePaste = useAppStore((s) => s.resolveDisableMultilinePaste);
   const layersRef = useRef<HTMLDivElement | null>(null);
 
   // Unlock and fingerprint confirmation are independent of guard saves and conflict IPC.
@@ -65,6 +70,10 @@ export const App: React.FC = () => {
     ? { layer: "host-key", requestId: `${hostKey.sessionId}:${hostKey.prompt.fingerprint}` }
     : conflictId
     ? { layer: "transfer-conflict", requestId: conflictId, busy: conflictBusy }
+    : disableMultilinePaste !== null
+    ? { layer: "paste-preference", requestId: String(disableMultilinePaste) }
+    : terminalPaste
+    ? { layer: "terminal-paste", requestId: terminalPaste.id }
     : null;
   useDialogIsolation(layersRef, selected);
 
@@ -331,6 +340,17 @@ export const App: React.FC = () => {
         <SessionModal />
         <SettingsModal />
       </div>
+    </div>
+    <div data-dialog-layer="paste-preference" className={selected?.layer === "paste-preference" ? "relative z-20" : "relative z-10"}>
+      {disableMultilinePaste !== null && selected?.layer === "paste-preference" && (
+        <DisableMultilinePasteModal
+          requestId={disableMultilinePaste}
+          onResolve={(approved) => void resolveDisableMultilinePaste(disableMultilinePaste, approved)}
+        />
+      )}
+    </div>
+    <div data-dialog-layer="terminal-paste" className={selected?.layer === "terminal-paste" ? "relative z-20" : "relative z-10"}>
+      {terminalPaste && selected?.layer === "terminal-paste" && <TerminalPasteConfirmModal request={terminalPaste} />}
     </div>
     <div data-dialog-layer="transfer-conflict" className={selected?.layer === "transfer-conflict" ? "relative z-20" : "relative z-10"}>
       <TransferConflictModal />

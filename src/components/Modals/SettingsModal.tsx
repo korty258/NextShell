@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   Archive,
@@ -19,6 +19,7 @@ import { api } from "../../lib/ipc";
 import { resolveTerminalTheme, TERMINAL_THEMES } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
 import type { KnownHostEntry } from "../../types";
+import { TerminalBehaviorSettings } from "./TerminalBehaviorSettings";
 
 export const SettingsModal: React.FC = () => {
   const open = useAppStore((s) => s.settingsModalOpen);
@@ -31,12 +32,20 @@ export const SettingsModal: React.FC = () => {
   const lockVault = useAppStore((s) => s.lockVault);
   const refreshVaultData = useAppStore((s) => s.refreshVaultData);
   const showToast = useAppStore((s) => s.showToast);
+  const tab = useAppStore((s) => s.settingsPage);
+  const setTab = useAppStore((s) => s.setSettingsPage);
+  const requestDisableMultilinePaste = useAppStore((s) => s.requestDisableMultilinePaste);
+  const multilinePastePreferenceSaving = useAppStore((s) => s.multilinePastePreferenceSaving);
 
-  const [tab, setTab] = useState<"appearance" | "security" | "backup">("appearance");
   const [newPwd, setNewPwd] = useState("");
   const [backupPwd, setBackupPwd] = useState("");
   const [busyBackup, setBusyBackup] = useState(false);
   const [knownHosts, setKnownHosts] = useState<KnownHostEntry[]>([]);
+  const navigation = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    if (open) navigation.current?.querySelector<HTMLButtonElement>('[aria-current="page"]')?.focus({ preventScroll: true });
+  }, [open]);
 
   useEffect(() => {
     if (open && tab === "security") {
@@ -150,14 +159,15 @@ export const SettingsModal: React.FC = () => {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/65 backdrop-blur-sm p-4">
       <div className="w-full max-w-2xl rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <div className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-2">
+          <div className="min-w-0 flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               偏好设置与安全中心
             </h3>
-            <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 rounded-lg p-0.5 border border-slate-200 dark:border-slate-800">
+            <nav ref={navigation} aria-label="设置页面" className="flex flex-wrap items-center gap-1 bg-slate-100 dark:bg-slate-900 rounded-lg p-0.5 border border-slate-200 dark:border-slate-800">
               <button
                 onClick={() => setTab("appearance")}
+                aria-current={tab === "appearance" ? "page" : undefined}
                 className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 ${
                   tab === "appearance"
                     ? "bg-white dark:bg-slate-800 text-sky-600 dark:text-sky-300 shadow-xs"
@@ -167,36 +177,50 @@ export const SettingsModal: React.FC = () => {
                 <Palette className="w-3.5 h-3.5" /> 外观与终端
               </button>
               <button
+                onClick={() => setTab("terminal")}
+                aria-current={tab === "terminal" ? "page" : undefined}
+                className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 ${
+                  tab === "terminal"
+                    ? "bg-white dark:bg-slate-800 text-sky-600 dark:text-sky-300 shadow-xs"
+                    : "text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <Keyboard className="w-3.5 h-3.5" /> 终端行为
+              </button>
+              <button
                 onClick={() => setTab("security")}
+                aria-current={tab === "security" ? "page" : undefined}
                 className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 ${
                   tab === "security"
                     ? "bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-300 shadow-xs"
                     : "text-slate-500 dark:text-slate-400"
                 }`}
               >
-                <Shield className="w-3.5 h-3.5" /> 凭证库与指纹
+                <Shield className="w-3.5 h-3.5" /> 安全设置
               </button>
               <button
                 onClick={() => setTab("backup")}
+                aria-current={tab === "backup" ? "page" : undefined}
                 className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 ${
                   tab === "backup"
                     ? "bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-300 shadow-xs"
                     : "text-slate-500 dark:text-slate-400"
                 }`}
               >
-                <Archive className="w-3.5 h-3.5" /> 备份与效率
+                <Archive className="w-3.5 h-3.5" /> 备份与恢复
               </button>
-            </div>
+            </nav>
           </div>
           <button
             onClick={() => setOpen(false)}
+            aria-label="关闭设置"
             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 text-xs space-y-5">
+        <div key={tab} className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5 text-xs space-y-5">
           {tab === "appearance" && (
             <>
               <div>
@@ -313,31 +337,16 @@ export const SettingsModal: React.FC = () => {
                 </div>
               </div>
 
-              <div className="flex items-center gap-6 pt-1">
-                <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={preferences.copy_on_select}
-                    onChange={(e) =>
-                      void updatePreferences({ copy_on_select: e.target.checked })
-                    }
-                    className="accent-sky-500"
-                  />
-                  选中即复制
-                </label>
-                <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={preferences.right_click_paste}
-                    onChange={(e) =>
-                      void updatePreferences({ right_click_paste: e.target.checked })
-                    }
-                    className="accent-sky-500"
-                  />
-                  右键快速粘贴
-                </label>
-              </div>
             </>
+          )}
+
+          {tab === "terminal" && (
+            <TerminalBehaviorSettings
+              preferences={preferences}
+              multilinePastePreferenceSaving={multilinePastePreferenceSaving}
+              updatePreferences={updatePreferences}
+              requestDisableMultilinePaste={requestDisableMultilinePaste}
+            />
           )}
 
           {tab === "security" && (

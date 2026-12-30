@@ -321,6 +321,10 @@ fn default_theme_id() -> String {
     "system".to_string()
 }
 
+fn enabled_by_default() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppPreferences {
     #[serde(default = "default_ui_theme")]
@@ -333,7 +337,14 @@ pub struct AppPreferences {
     pub cursor_style: String,
     pub monitor_interval_ms: u64,
     pub copy_on_select: bool,
+    #[serde(default)]
     pub right_click_paste: bool,
+    #[serde(default = "enabled_by_default")]
+    pub smart_ctrl_c: bool,
+    #[serde(default = "enabled_by_default")]
+    pub ctrl_v_paste: bool,
+    #[serde(default = "enabled_by_default")]
+    pub confirm_multiline_paste: bool,
     #[serde(default)]
     pub ipdata_path: Option<String>,
     #[serde(default)]
@@ -351,10 +362,77 @@ impl Default for AppPreferences {
             cursor_style: "bar".to_string(),
             monitor_interval_ms: 2000,
             copy_on_select: true,
-            right_click_paste: true,
+            right_click_paste: false,
+            smart_ctrl_c: true,
+            ctrl_v_paste: true,
+            confirm_multiline_paste: true,
             ipdata_path: None,
             ipdata_global_path: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::AppPreferences;
+
+    #[test]
+    fn right_click_menu_is_default_and_saved_clipboard_preferences_survive() {
+        let defaults = AppPreferences::default();
+        assert!(!defaults.right_click_paste);
+        assert!(defaults.copy_on_select);
+        let mut json = serde_json::to_value(defaults).expect("serialize preferences");
+        json["copy_on_select"] = false.into();
+        for saved_value in [true, false] {
+            json["right_click_paste"] = saved_value.into();
+            let saved: AppPreferences =
+                serde_json::from_value(json.clone()).expect("deserialize saved preferences");
+            assert_eq!(saved.right_click_paste, saved_value);
+            assert!(!saved.copy_on_select);
+        }
+        json.as_object_mut()
+            .expect("preferences object")
+            .remove("right_click_paste");
+        let legacy: AppPreferences = serde_json::from_value(json)
+            .expect("deserialize preferences without right-click option");
+        assert!(!legacy.right_click_paste);
+        assert!(!legacy.copy_on_select);
+    }
+
+    #[test]
+    fn legacy_terminal_preferences_fill_only_missing_new_fields() {
+        for saved_right_click in [true, false] {
+            let mut legacy = serde_json::to_value(AppPreferences {
+                copy_on_select: false,
+                right_click_paste: saved_right_click,
+                font_size: 19,
+                ..AppPreferences::default()
+            })
+            .unwrap();
+            for name in ["smart_ctrl_c", "ctrl_v_paste", "confirm_multiline_paste"] {
+                legacy.as_object_mut().unwrap().remove(name);
+            }
+            let loaded: AppPreferences = serde_json::from_value(legacy).unwrap();
+            assert!(loaded.smart_ctrl_c && loaded.ctrl_v_paste && loaded.confirm_multiline_paste);
+            assert_eq!(loaded.right_click_paste, saved_right_click);
+            assert!(!loaded.copy_on_select);
+            assert_eq!(loaded.font_size, 19);
+        }
+    }
+
+    #[test]
+    fn disabled_terminal_preferences_round_trip_without_defaulting() {
+        let disabled = AppPreferences {
+            smart_ctrl_c: false,
+            ctrl_v_paste: false,
+            confirm_multiline_paste: false,
+            ..AppPreferences::default()
+        };
+        let json = serde_json::to_string(&disabled).unwrap();
+        let loaded: AppPreferences = serde_json::from_str(&json).unwrap();
+        assert!(!loaded.smart_ctrl_c && !loaded.ctrl_v_paste && !loaded.confirm_multiline_paste);
+        assert!(loaded.copy_on_select);
+        assert!(!loaded.right_click_paste);
     }
 }
 

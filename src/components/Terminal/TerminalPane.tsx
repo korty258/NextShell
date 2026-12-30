@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -10,14 +10,21 @@ import { api } from "../../lib/ipc";
 import { resolveTerminalTheme } from "../../lib/themes";
 import { subscribeTerminalOutput, useAppStore } from "../../store/useAppStore";
 import type { TerminalTab } from "../../types";
+import { isComposingKey } from "../Modals/useDialogIsolation";
+import { bindTerminalInteractions, terminalSessionConnected } from "./bindTerminalInteractions";
+import { bindTerminalData } from "./bindTerminalData";
+import type { TerminalMenuRequest } from "./TerminalContextMenu";
 
 interface TerminalPaneProps {
   tab: TerminalTab;
   isFocused: boolean;
   onFocus: () => void;
+  setMenu: React.Dispatch<React.SetStateAction<TerminalMenuRequest | null>>;
 }
 
-export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFocus }) => {
+export const TerminalPane: React.FC<TerminalPaneProps> = ({
+  tab, isFocused, onFocus, setMenu,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -33,11 +40,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const find = useCallback((toggle: boolean) => {
+    setSearchOpen((open) => !toggle || !open);
+    if (!toggle) searchInputRef.current?.focus();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus();
+  }, [searchOpen]);
 
   // Initialize xterm instance once per backend tab id
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || tab.id.startsWith("connecting-")) return;
+    if (!el) return;
+    if (tab.id.startsWith("connecting-")) {
+      return bindTerminalInteractions(el, null, tab.id, setMenu, find).dispose;
+    }
 
     const theme = resolveTerminalTheme(preferences.theme_id, isDark);
     const term = new Terminal({
@@ -63,6 +81,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
     term.unicode.activeVersion = "11";
 
     term.open(el);
+    const transport = bindTerminalData(term, {
+      canWrite: () => termRef.current === term && el.isConnected && terminalSessionConnected(tab.id),
+      canSendUserInput: () => interactions.canSendUserInput(),
+      write: async (data, userInput) => {
+        await api.terminalWrite(tab.id, data);
+        if (userInput && tab.protocol === "ssh" && (data.includes("\r") || data.includes("\n"))) {
+          useAppStore.getState().scheduleProbeTerminalCwd(tab.id);
+        }
+      },
+    });
+    const interactions = bindTerminalInteractions(el, term, tab.id, setMenu, find, transport.paste);
     try {
       const webgl = new WebglAddon();
       webgl.onContextLoss(() => webgl.dispose());
@@ -76,6 +105,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
     searchRef.current = search;
 
     const doFit = () => {
+      if (!el.clientWidth || !el.clientHeight) return;
       try {
         fit.fit();
         if (term.cols > 0 && term.rows > 0) {
@@ -88,73 +118,37 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
     };
 
     // Fit on next paint
-    requestAnimationFrame(doFit);
-
-    const dataDisp = term.onData((data) => {
-      void api.terminalWrite(tab.id, data).catch(() => {});
-      if (tab.protocol === "ssh" && (data.includes("\r") || data.includes("\n"))) {
-        useAppStore.getState().scheduleProbeTerminalCwd(tab.id);
-      }
-    });
-
-    const selDisp = term.onSelectionChange(() => {
-      if (useAppStore.getState().preferences.copy_on_select) {
-        const text = term.getSelection();
-        if (text) {
-          void navigator.clipboard.writeText(text).catch(() => {});
-        }
-      }
-    });
-
-    term.attachCustomKeyEventHandler((ev) => {
-      if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === "f" && ev.type === "keydown") {
-        setSearchOpen((prev) => !prev);
-        setTimeout(() => searchInputRef.current?.focus(), 30);
-        return false;
-      }
-      if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === "c" && ev.type === "keydown") {
-        const sel = term.getSelection();
-        if (sel) void navigator.clipboard.writeText(sel).catch(() => {});
-        return false;
-      }
-      if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === "v" && ev.type === "keydown") {
-        void navigator.clipboard
-          .readText()
-          .then((txt) => {
-            if (txt) void api.terminalWrite(tab.id, txt);
-          })
-          .catch(() => {});
-        return false;
-      }
-      return true;
-    });
+    let fitFrame = requestAnimationFrame(doFit);
 
     const unsub = subscribeTerminalOutput(tab.id, (bytes) => {
       term.write(bytes);
     });
 
     const observer = new ResizeObserver(() => {
-      requestAnimationFrame(doFit);
+      cancelAnimationFrame(fitFrame);
+      fitFrame = requestAnimationFrame(doFit);
     });
     observer.observe(el);
 
     return () => {
       observer.disconnect();
+      cancelAnimationFrame(fitFrame);
       unsub();
-      dataDisp.dispose();
-      selDisp.dispose();
+      transport.dispose();
+      interactions.dispose();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id]);
+  }, [tab.id, setMenu, find]);
 
   // Dynamically apply preference changes without recreating PTY
   useEffect(() => {
     const term = termRef.current;
-    if (!term) return;
+    const el = containerRef.current;
+    if (!term || !el) return;
     const theme = resolveTerminalTheme(preferences.theme_id, isDark);
     term.options.theme = theme.xterm;
     term.options.fontFamily = preferences.font_family;
@@ -162,7 +156,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
     term.options.lineHeight = preferences.line_height;
     term.options.cursorStyle =
       (preferences.cursor_style as "bar" | "block" | "underline") || "bar";
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
+      if (!el.clientWidth || !el.clientHeight) return;
       try {
         fitRef.current?.fit();
         if (term.cols > 0 && term.rows > 0) {
@@ -173,26 +168,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
         // ignore
       }
     });
-  }, [preferences, isDark, tab.id, updateTabSize]);
+    return () => cancelAnimationFrame(frame);
+  }, [
+    preferences.theme_id, preferences.font_family, preferences.font_size, preferences.line_height,
+    preferences.cursor_style, isDark, tab.id, updateTabSize,
+  ]);
 
   useEffect(() => {
     if (isFocused) {
       termRef.current?.focus();
     }
   }, [isFocused]);
-
-  const handleContextMenu = (e: React.MouseEvent) => {
-    if (!preferences.right_click_paste) return;
-    e.preventDefault();
-    void navigator.clipboard
-      .readText()
-      .then((txt) => {
-        if (txt && tab.status === "connected") {
-          void api.terminalWrite(tab.id, txt);
-        }
-      })
-      .catch(() => {});
-  };
 
   const theme = resolveTerminalTheme(preferences.theme_id, isDark);
 
@@ -202,8 +188,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
         isFocused ? "ring-1 ring-sky-500/40" : ""
       }`}
       style={{ backgroundColor: theme.xterm.background }}
-      onMouseDown={onFocus}
-      onContextMenu={handleContextMenu}
     >
       {/* Floating terminal search bar */}
       {searchOpen && (
@@ -217,6 +201,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
               searchRef.current?.findNext(e.target.value);
             }}
             onKeyDown={(e) => {
+              if (isComposingKey(e.nativeEvent)) return;
               if (e.key === "Enter") {
                 if (e.shiftKey) searchRef.current?.findPrevious(searchQuery);
                 else searchRef.current?.findNext(searchQuery);
@@ -256,7 +241,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
 
       {/* Connecting / Error / Closed Overlay */}
       {tab.status === "connecting" && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950/80 backdrop-blur-sm gap-3">
+        <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950/80 backdrop-blur-sm gap-3">
           <div className="w-8 h-8 rounded-full border-2 border-sky-400 border-t-transparent animate-spin" />
           <div className="text-sm text-slate-200">正在建立 SSH 安全连接...</div>
           <div className="text-xs text-slate-400 font-mono">{tab.subtitle}</div>
@@ -288,7 +273,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ tab, isFocused, onFo
         </div>
       )}
 
-      <div ref={containerRef} className="flex-1 w-full h-full overflow-hidden" />
+      <div
+        ref={containerRef}
+        className="flex-1 w-full h-full overflow-hidden"
+        onMouseDown={(event) => {
+          if (event.button === 0) onFocus();
+        }}
+      />
     </div>
   );
 };

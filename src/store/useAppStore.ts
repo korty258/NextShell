@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { api } from "../lib/ipc";
 import { clearOsc7Buffer, extractOsc7PathForTab } from "../lib/osc7";
+import type { TerminalPasteRequest } from "../components/Terminal/terminalClipboard";
+import { createPreferenceSaveQueue } from "./preferenceSaveQueue";
 import {
   editorFileNeedsGuard,
   getAffectedEditorFiles,
@@ -22,6 +24,7 @@ import type {
   SessionConfig,
   SessionGroup,
   SessionUpsertInput,
+  SettingsPage,
   TerminalEvent,
   TerminalTab,
   TransferConflictPayload,
@@ -196,6 +199,8 @@ interface AppState {
   activeTabId: string | null;
   splitMode: "none" | "vertical" | "horizontal";
   secondaryTabId: string | null;
+  closingTabIds: Record<string, boolean>;
+  terminalPasteRequest: TerminalPasteRequest | null;
 
   sidebarOpen: boolean;
   sidebarTab: "sessions" | "commands";
@@ -223,6 +228,9 @@ interface AppState {
   sessionModalOpen: boolean;
   editingSession: SessionConfig | null;
   settingsModalOpen: boolean;
+  settingsPage: SettingsPage;
+  disableMultilinePasteRequest: number | null;
+  multilinePastePreferenceSaving: boolean;
   netToolboxOpen: boolean;
   commandPaletteOpen: boolean;
   pendingHostKey: PendingHostKeyVerify | null;
@@ -300,7 +308,10 @@ interface AppState {
 
   openSessionModal: (session?: SessionConfig | null) => void;
   closeSessionModal: () => void;
-  setSettingsModalOpen: (open: boolean) => void;
+  setSettingsModalOpen: (open: boolean, page?: SettingsPage) => void;
+  setSettingsPage: (page: SettingsPage) => void;
+  requestDisableMultilinePaste: () => void;
+  resolveDisableMultilinePaste: (requestId: number, approved: boolean) => Promise<void>;
   setNetToolboxOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   confirmHostKeyAndConnect: () => Promise<void>;
@@ -318,7 +329,10 @@ const DEFAULT_PREFS: AppPreferences = {
   cursor_style: "bar",
   monitor_interval_ms: 2000,
   copy_on_select: true,
-  right_click_paste: true,
+  right_click_paste: false,
+  smart_ctrl_c: true,
+  ctrl_v_paste: true,
+  confirm_multiline_paste: true,
   ipdata_path: null,
   ipdata_global_path: null,
 };
@@ -339,6 +353,25 @@ function parseApiError(err: unknown): ApiErrorPayload {
   return { code: "general", message: err instanceof Error ? err.message : String(err) };
 }
 
+let nextSettingsRequestId = 0;
+const preferenceSaves = createPreferenceSaveQueue({
+  current: () => useAppStore.getState().preferences,
+  publish: (preferences) => useAppStore.setState({ preferences }),
+  read: async () => ({ ...DEFAULT_PREFS, ...await api.getPreferences() }),
+  write: (preferences) => api.savePreferences(preferences),
+  onFailure: (error) => useAppStore.getState().showToast("error", `保存偏好失败: ${parseApiError(error).message}`),
+  onMonitorIntervalChanged: () => useAppStore.getState().restartMonitorForActiveTab(),
+});
+
+async function saveMultilinePastePreference(patch: Partial<AppPreferences>) {
+  try {
+    useAppStore.setState({ multilinePastePreferenceSaving: true, disableMultilinePasteRequest: null });
+    await preferenceSaves.save(patch);
+  } finally {
+    useAppStore.setState({ multilinePastePreferenceSaving: false });
+  }
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   systemDark:
@@ -356,6 +389,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeTabId: null,
   splitMode: "none",
   secondaryTabId: null,
+  closingTabIds: {},
+  terminalPasteRequest: null,
 
   sidebarOpen: true,
   sidebarTab: "sessions",
@@ -383,6 +418,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   sessionModalOpen: false,
   editingSession: null,
   settingsModalOpen: false,
+  settingsPage: "appearance",
+  disableMultilinePasteRequest: null,
+  multilinePastePreferenceSaving: false,
   netToolboxOpen: false,
   commandPaletteOpen: false,
   pendingHostKey: null,
@@ -392,12 +430,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   bootstrap: async () => {
     try {
-      const [vaultStatus, preferences, localShells] = await Promise.all([
+      const [vaultStatus, , localShells] = await Promise.all([
         api.vaultStatus(),
-        api.getPreferences(),
+        preferenceSaves.load(),
         api.detectLocalShells(),
       ]);
-      set({ vaultStatus, preferences, localShells });
+      set({ vaultStatus, localShells });
       await get().refreshVaultData();
       set({ initialized: true });
       await get().restartMonitorForActiveTab();
@@ -439,17 +477,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   updatePreferences: async (partial) => {
-    const next = { ...get().preferences, ...partial };
-    set({ preferences: next });
-    try {
-      const saved = await api.savePreferences(next);
-      set({ preferences: saved });
-      if (partial.monitor_interval_ms !== undefined) {
-        await get().restartMonitorForActiveTab();
-      }
-    } catch (err) {
-      const e = parseApiError(err);
-      get().showToast("error", `保存偏好失败: ${e.message}`);
+    const { confirm_multiline_paste: enable, ...ordinary } = partial;
+    const state = get();
+    if (enable === true && !state.preferences.confirm_multiline_paste &&
+        !state.multilinePastePreferenceSaving && state.disableMultilinePasteRequest === null) {
+      await saveMultilinePastePreference(partial);
+    } else if (Object.keys(ordinary).length) {
+      // Turning protection off requires a live risk confirmation request.
+      await preferenceSaves.save(ordinary);
     }
   },
 
@@ -707,6 +742,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (!tabId.startsWith("connecting-")) {
+      set((s) => ({ closingTabIds: { ...s.closingTabIds, [tabId]: true } }));
       await api.terminalClose(tabId).catch(() => {});
     }
     outputListeners.delete(tabId);
@@ -727,6 +763,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const nextSecondary = s.secondaryTabId === tabId ? null : s.secondaryTabId;
       const nextTabCwds = { ...s.tabCwds };
       delete nextTabCwds[tabId];
+      const closingTabIds = { ...s.closingTabIds };
+      delete closingTabIds[tabId];
 
       // R01-P0-06 (F01-T08): Atomic post-close preservation.
       // Any file that is already detached, OR was newly opened/reopened while `terminalClose`
@@ -767,6 +805,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         : (nextEditorFiles[nextEditorFiles.length - 1]?.key ?? null);
       return {
         tabs: remaining,
+        closingTabIds,
         activeTabId: nextActive,
         secondaryTabId: nextSecondary,
         splitMode: nextSecondary === null && remaining.length < 2 ? "none" : s.splitMode,
@@ -1358,7 +1397,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   restartMonitorForActiveTab: async () => {
     const epoch = ++monitorEpoch;
-    const { monitorId, monitorOpen, activeTabId, tabs, sessions, preferences } = get();
+    const { monitorId, monitorOpen, activeTabId, tabs, sessions } = get();
+    const interval = preferenceSaves.monitorInterval();
     if (monitorId) {
       set({ monitorId: null });
       await api.stopMonitor(monitorId).catch(() => {});
@@ -1388,7 +1428,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const newMonId = await api.startMonitor(
         targetTabId,
-        preferences.monitor_interval_ms,
+        interval,
         (metrics) => {
           if (epoch !== monitorEpoch || get().monitorPaused) return;
           const memPct =
@@ -2103,7 +2143,27 @@ export const useAppStore = create<AppState>((set, get) => ({
   openSessionModal: (session = null) =>
     set({ sessionModalOpen: true, editingSession: session ?? null }),
   closeSessionModal: () => set({ sessionModalOpen: false, editingSession: null }),
-  setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+  setSettingsModalOpen: (open, page = "appearance") =>
+    set({ settingsModalOpen: open, settingsPage: page, disableMultilinePasteRequest: null }),
+  setSettingsPage: (page) => set({ settingsPage: page, disableMultilinePasteRequest: null }),
+  requestDisableMultilinePaste: () => {
+    const state = get();
+    if (state.settingsModalOpen && state.settingsPage === "terminal" &&
+        state.preferences.confirm_multiline_paste && !state.multilinePastePreferenceSaving &&
+        state.disableMultilinePasteRequest === null) {
+      set({ disableMultilinePasteRequest: ++nextSettingsRequestId });
+    }
+  },
+  resolveDisableMultilinePaste: async (requestId, approved) => {
+    const state = get();
+    if (state.disableMultilinePasteRequest === null || state.disableMultilinePasteRequest !== requestId ||
+        state.multilinePastePreferenceSaving) return;
+    if (approved && state.preferences.confirm_multiline_paste) {
+      await saveMultilinePastePreference({ confirm_multiline_paste: false });
+    } else {
+      set({ disableMultilinePasteRequest: null });
+    }
+  },
   setNetToolboxOpen: (open) => set({ netToolboxOpen: open }),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
 

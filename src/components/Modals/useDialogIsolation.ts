@@ -1,6 +1,6 @@
 import { type RefObject, useCallback, useLayoutEffect, useRef } from "react";
 
-type DialogLayer = "editor-guard" | "vault" | "host-key" | "transfer-conflict";
+type DialogLayer = "editor-guard" | "vault" | "host-key" | "transfer-conflict" | "terminal-paste" | "paste-preference";
 
 export interface ActiveDialog {
   layer: DialogLayer;
@@ -68,6 +68,20 @@ export function isComposingKey(event: KeyboardEvent) {
   return event.isComposing || event.keyCode === 229;
 }
 
+export function trackDialogActionKey(
+  event: Pick<KeyboardEvent, "key" | "repeat">,
+  dialog: Pick<HTMLElement, "hasAttribute"> | null,
+  handledPresses: Set<string>,
+) {
+  const { key } = event;
+  const space = key === " " && (handledPresses.has(key) || dialog?.hasAttribute("data-dialog-protect-space"));
+  if (key !== "Enter" && key !== "Escape" && !space) return false;
+  if (event.repeat && (dialog || handledPresses.has(key))) return true;
+  if (dialog) handledPresses.add(key);
+  else handledPresses.delete(key);
+  return false;
+}
+
 export function useDialogIsolation(rootRef: RefObject<HTMLDivElement | null>, selected: ActiveDialog | null) {
   const activeDialog = useRef<HTMLElement | null>(null);
   const triggerToRestore = useRef<HTMLElement | null>(null);
@@ -106,14 +120,9 @@ export function useDialogIsolation(rootRef: RefObject<HTMLDivElement | null>, se
       if (event.altKey && event.key === "F4") return;
       const dialog = activeDialog.current;
       const { key } = event;
-      const actionKey = key === "Enter" || key === "Escape";
-      if (actionKey) {
-        if (event.repeat && (dialog || handledPresses.has(key))) {
-          consume(event);
-          return;
-        }
-        if (dialog) handledPresses.add(key);
-        else handledPresses.delete(key);
+      if (trackDialogActionKey(event, dialog, handledPresses)) {
+        consume(event);
+        return;
       }
       if (!dialog) return;
       const inside = event.target instanceof Node && dialog.contains(event.target);

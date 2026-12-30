@@ -12,10 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Planned (v0.2.0)
 - OS Keyring / Windows DPAPI master key protection option for Vault.
-- Multi-line paste safety confirmation modal in terminal panes.
 - Expand automated SSH/SFTP integration coverage and Vitest store tests.
 
 ---
+
+## [0.1.4]
+
+- SSH and local terminals share a right-click menu. Choose the menu or quick paste, and configure copy on select, in the new Terminal behavior page.
+- With smart copy enabled, `Ctrl+C` copies a selection or interrupts the terminal when no text is selected. With quick paste enabled, `Ctrl+V` reads the Windows clipboard. The terminal also supports `Ctrl+Shift+C` for copy and `Ctrl+Shift+V` for paste.
+- Multiline paste, including a trailing line break, previews the text for confirmation by default. Pending paste is tied to the originating session, and repeated input is guarded during clipboard reads and confirmation.
+- Upgrades retain saved right-click and copy-on-select preferences. To switch to the menu, select **打开右键菜单** in **Settings → 终端行为 → 右键行为**. [Bilingual release notes](docs/releases/v0.1.4.md)
 
 ## [0.1.3]
 
